@@ -13,7 +13,12 @@ NAMES = {
     "Kim Kitsuragi": "金·曷城",
     "measurehead": "量颅先生",
     "manana": "马尼亚纳",
-    "Kineema": "金的汽车",
+    "Kineema": "金的锐影警车",
+    "Tommy Lhomme": "司机汤米",
+    "Monument": "纪念碑",
+    "Electronic Doorbell": "电子门铃",
+    "Plaza Tiretracks": "广场轮胎印",
+    "gardener": "园丁",
     "Mailbox Prefab": "邮箱",
     "Cunos-shack-int": "坤诺的小屋",
     "Pawnshop-int": "当铺",
@@ -47,8 +52,21 @@ def ranked(state, targets, current=""):
         focus = terms(title + " " + " ".join(steps))
         hints = terms(task.get("description", ""))
         scores = [min(6, len(focus & keys) * 3 + len(hints & keys)) for keys in evidence]
+        for index, target in enumerate(targets):
+            if title in target.get("goals", ()):
+                scores[index] = 16
+            elif target.get("kind") == "exit":
+                # A place named after a person is only an indirect lead.
+                scores[index] = min(2, scores[index])
         match = max(scores, default=0)
-        priority = (bool(match), bool(task.get("timed")), match, bool(steps), title == current)
+        priority = (
+            match >= 16,
+            bool(match),
+            bool(task.get("timed")),
+            match,
+            bool(steps),
+            title == current,
+        )
         plans.append((priority, task, scores))
     plans.sort(key=lambda row: row[0], reverse=True)
     best = plans[0][2] if plans else [0] * len(targets)
@@ -74,9 +92,14 @@ def menu(state, targets, current):
     plans, ordered = ranked(state, targets, current)
     # Keep room for people and exits when a map has many props.
     picks = ordered[:8]
+    for plan in plans[:6]:
+        linked = next((o for o in ordered if plan["title"] in o.get("goals", ())), None)
+        if linked and linked not in picks and len(picks) < 12:
+            picks.append(linked)
     for kind in ("person", "exit", "door", "object"):
         for item in [o for o in ordered if o.get("kind") == kind and o not in picks][:2]:
-            picks.append(item)
+            if len(picks) < 16:
+                picks.append(item)
     lines = [
         "从可达目标中选最能推进当前任务的一项。优先限时、已具备条件的子任务，结合物品与已知线索判断。无关时另选可做任务。过门后重新规划，避免折返。无安全进展选0。"
     ]
@@ -90,7 +113,13 @@ def menu(state, targets, current):
     choices = []
     for i, o in enumerate(picks, 1):
         kind = KINDS[o.get("kind", "object")]
-        choices.append(dict(o, text=f"{i}. {kind}{label(o)}（路径约 {o['distance'] / 10:.1f}）"))
+        related = [
+            str(j) for j, task in enumerate(plans[:6], 1) if task["title"] in o.get("goals", ())
+        ]
+        hint = "，对话可能推进任务" + "、".join(related) if related else ""
+        choices.append(
+            dict(o, text=f"{i}. {kind}{label(o)}（路径约 {o['distance'] / 10:.1f}{hint}）")
+        )
     return dict(speaker="任务规划", line="\n".join(lines), options=choices)
 
 

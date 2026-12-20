@@ -202,7 +202,8 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
             NSString *name = str(call(entity, "get_name"));
             if (!name.length)
                 continue;
-            if ([name isEqual:@"Mailbox Prefab"] || [name isEqual:@"Kineema"])
+            if ([name isEqual:@"Mailbox Prefab"] || [name isEqual:@"Kineema"] ||
+                [name isEqual:@"Monument"] || [name isEqual:@"Plaza Tiretracks"])
                 kind = @"object";
             NSNumber *distance = paths[@(key)];
             if (!distance || [requested isEqual:@(key)]) {
@@ -221,14 +222,14 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
             if (distance.intValue < 0)
                 continue;
             targets[key] = entity;
-            [options addObject:@{
-                @"id" : @(key),
-                @"text" : name,
-                @"kind" : kind,
-                @"to" : area,
-                @"distance" : distance,
-                @"continue" : @NO
-            }];
+            [options addObject:[@{
+                         @"id" : @(key),
+                         @"text" : name,
+                         @"kind" : kind,
+                         @"to" : area,
+                         @"distance" : distance,
+                         @"continue" : @NO
+                     } mutableCopy]];
         } catch (S) {
             continue;
         }

@@ -27,20 +27,6 @@ static std::vector<P> listEntries(P group, int maxCount) {
                 rows.push_back(items[i]);
         return rows;
     }
-    if (!strcmp(n, "String[]")) {
-        P *items = (P *)((char *)group + array_object_header_size());
-        for (int i = 0; i < (int)array_length(group) && i < maxCount; i++)
-            if (items[i])
-                rows.push_back(items[i]);
-        return rows;
-    }
-    if (!strcmp(n, "String[]")) {
-        P *items = (P *)((char *)group + array_object_header_size());
-        for (int i = 0; i < (int)array_length(group) && i < maxCount; i++)
-            if (items[i])
-                rows.push_back(items[i]);
-        return rows;
-    }
     if (!strcmp(n, "List`1")) {
         int count = value<int>(call(group, "get_Count"), "Int32");
         if (count <= 0 || count > 8192)
@@ -181,7 +167,83 @@ static NSDictionary *sheetFacts() {
         data[@"skills"] = skills;
     return data;
 }
-static void deepFacts(NSMutableDictionary *state) {
+// Only collect literal flag writes. Never evaluate scripts or fetch dialogue text.
+static void flagWrites(P entry, NSMutableSet *writes) {
+    if (!entry || cls(entry) != klass("PixelCrushers.DialogueSystem", "DialogueEntry"))
+        return;
+    NSString *source = str(field(entry, "userScript"));
+    if (!source.length || source.length > 8192)
+        return;
+    static NSRegularExpression *assignment = [NSRegularExpression
+        regularExpressionWithPattern:
+            @"(?:^|[;\\n])\\s*(?:FinishTask\\s*\\(\\s*[\"']([a-zA-Z0-9_. -]{2,160})[\"']\\s*\\)|"
+            @"SetVariableValue\\s*\\(\\s*[\"']([a-zA-Z0-9_. -]{2,160})[\"']\\s*,\\s*true\\s*\\)|"
+            @"Variable\\s*\\[\\s*[\"']([a-zA-Z0-9_. -]{2,160})[\"']\\s*\\]\\s*=\\s*true\\b)"
+                             options:0
+                               error:nil];
+    for (NSTextCheckingResult *m in
+         [assignment matchesInString:source options:0 range:NSMakeRange(0, source.length)]) {
+        for (NSUInteger i = 1; i < m.numberOfRanges; i++)
+            if ([m rangeAtIndex:i].location != NSNotFound)
+                [writes addObject:[source substringWithRange:[m rangeAtIndex:i]]];
+    }
+}
+static NSSet *responseWrites(P item) {
+    NSMutableSet *writes = [NSMutableSet set];
+    try {
+        flagWrites(field(call(item, "get_response"), "destinationEntry"), writes);
+    } catch (S) {
+    }
+    return writes;
+}
+static NSSet *conversationWrites(P entity) {
+    static NSMutableDictionary *cache = [NSMutableDictionary dictionary];
+    P c = call(entity, "get_ConversationObject");
+    if (!c || cls(c) != klass("PixelCrushers.DialogueSystem", "Conversation"))
+        return nil;
+    NSNumber *key = @(value<int>(field(c, "id"), "Int32"));
+    if (cache[key])
+        return cache[key];
+    if (cache.count >= 256)
+        [cache removeAllObjects];
+    NSMutableSet *flags = [NSMutableSet set];
+    for (P entry : listEntries(field(c, "dialogueEntries"), 2048))
+        flagWrites(entry, flags);
+    cache[key] = flags;
+    return flags;
+}
+static void recordGoal(P item, NSString *title, NSMutableDictionary *links) {
+    try {
+        NSString *done = str(call(item, "get_DoneVariable"));
+        if (done.length)
+            links[done] = title;
+    } catch (S) {
+    }
+}
+static void connectGoals(NSMutableDictionary *state, std::map<int, P> &entities, NSDictionary *links) {
+    for (NSString *key in @[ @"nearby", @"options" ]) {
+        for (NSMutableDictionary *o in state[key]) {
+            NSSet *flags = o[@"_flags"];
+            [o removeObjectForKey:@"_flags"];
+            try {
+                auto it = entities.find([o[@"id"] intValue]);
+                if (it != entities.end() &&
+                    ([o[@"kind"] isEqual:@"person"] || [o[@"kind"] isEqual:@"object"])) {
+                    flags = conversationWrites(it->second);
+                }
+                NSMutableSet *matches = [NSMutableSet set];
+                for (NSString *flag in flags)
+                    if (links[flag])
+                        [matches addObject:links[flag]];
+                if (matches.count)
+                    o[@"goals"] = [matches.allObjects sortedArrayUsingSelector:@selector(compare:)];
+            } catch (S) {
+            }
+        }
+    }
+}
+
+static void deepFacts(NSMutableDictionary *state, NSMutableDictionary *links) {
     try {
         P app = singleton("FortressOccident", "ApplicationManager");
         if (app) {
@@ -229,6 +291,7 @@ static void deepFacts(NSMutableDictionary *state) {
                     [active addObject:name];
                     NSMutableDictionary *goal = [@{@"title" : name} mutableCopy];
                     [goals addObject:goal];
+                    recordGoal(task, name, links);
                     try {
                         goal[@"timed"] = @(value<bool>(call(task, "get_IsTimed"), "Boolean"));
                         goal[@"description"] = str(call(task, "get_LocalizedDescription"));
@@ -241,6 +304,7 @@ static void deepFacts(NSMutableDictionary *state) {
                                 value<bool>(call(item, "get_IsCanceled"), "Boolean") ||
                                 value<bool>(call(item, "get_IsSecret"), "Boolean"))
                                 continue;
+                            recordGoal(item, name, links);
                             NSString *step = str(call(item, "get_LocalizedName"));
                             if (step.length)
                                 [steps addObject:step];
@@ -272,4 +336,41 @@ static void deepFacts(NSMutableDictionary *state) {
     }
     if (previous)
         [state addEntriesFromDictionary:previous];
+}
+
+// Use the check already prepared for the tooltip. No roll, activation or RNG calls.
+static NSDictionary *rollInfo(P item, bool red) {
+    NSMutableDictionary *r = [@{@"type" : red ? @"red" : @"white"} mutableCopy];
+    try {
+        if (value<bool>(field(item, "fakeCheck"), "Boolean"))
+            return @{@"type" : @"unknown"};
+        P data = field(field(item, "checkHolderComponent"), "tooltipData");
+        if (!data)
+            data = call(field(item, "tooltipSourceComponent"), "get_Data");
+        P result = field(data, "checkResult");
+        if (!result || cls(result) != klass("Sunshine.Metric", "CheckResult"))
+            return r;
+        if (value<bool>(field(result, "isLocked"), "Boolean")) {
+            r[@"locked"] = @YES;
+            return r;
+        }
+        P forced = field(result, "forced");
+        API(object_unbox, P, P);
+        API(class_value_size, int, P, uint32_t *);
+        uint32_t alignment = 0;
+        if (cls(forced) != klass("Sunshine.Metric", "CheckForced") ||
+            class_value_size(cls(forced), &alignment) != 4 ||
+            *static_cast<int *>(object_unbox(forced)) != 0)
+            return r;
+        float p = value<float>(call(result, "Probability"), "Single");
+        if (isfinite(p) && p > 0 && p < 1)
+            r[@"pct"] = @(lround(p * 100));
+        else if (isfinite(p) && p > 1 && p <= 100)
+            r[@"pct"] = @(lround(p));
+        NSString *skill = str(call(result, "SkillName"));
+        if (skill.length && skill.length <= 40)
+            r[@"skill"] = skill;
+    } catch (S) {
+    }
+    return r;
 }

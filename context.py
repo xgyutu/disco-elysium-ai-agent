@@ -6,7 +6,7 @@ import re
 import time
 from collections import OrderedDict
 
-from memory import Evidence, Store
+from memory import Evidence, Store, terms
 
 TAG = re.compile(r"</?(?:color|b|i|u|size|sprite|font|style|link|alpha|br)\b[^>]{0,100}>", re.I)
 WORLD_KEYS = (
@@ -36,6 +36,30 @@ def text(value, limit):
 
 def fingerprint(value):
     return hashlib.sha256(compact(value).encode()).hexdigest()
+
+
+HIGH_ODDS = 80
+
+
+def check_context(options):
+    rolls, preferred = {}, []
+    for i, option in enumerate(options, 1):
+        if not option.get("check"):
+            continue
+        roll = option.get("roll") or {}
+        kind = roll.get("type")
+        item = {"type": kind if kind in ("red", "white") else "unknown"}
+        pct = roll.get("pct")
+        if type(pct) is int and 0 <= pct <= 100 and not roll.get("locked"):
+            item["pct"] = pct
+            if pct >= HIGH_ODDS and kind in ("red", "white"):
+                preferred.append(
+                    (not bool(option.get("goals")), bool(option.get("seen")), -pct, i)
+                )
+        if roll.get("skill"):
+            item["skill"] = text(roll["skill"], 40)
+        rolls[str(i)] = item
+    return rolls, [r[-1] for r in sorted(preferred)]
 
 
 class Notebook(Evidence):
@@ -115,6 +139,39 @@ class Notebook(Evidence):
         # Send detailed skills for checks, four base abilities otherwise.
         checks = [i + 1 for i, o in enumerate(state.get("options", [])) if o.get("check")]
         seen = [i + 1 for i, o in enumerate(state.get("options", [])) if o.get("seen")]
+        if checks:
+            rolls, preferred = check_context(state["options"])
+            world["rolls"] = rolls
+            if preferred:
+                world["highChance"] = preferred
+        progress = {
+            str(i): [text(t, 36) for t in option["goals"][:2] if t in state.get("tasks", ())]
+            for i, option in enumerate(state.get("options", []), 1)
+            if option.get("goals") and not option.get("continue")
+        }
+        if progress and menu["speaker"] != "任务规划":
+            world["progress"] = {k: v for k, v in progress.items() if v}
+        if menu["speaker"] != "任务规划" and state.get("journal"):
+            # Bring back the relevant active step even when outside the five newest tasks.
+            evidence = terms(" ".join([menu["speaker"], menu["line"], *choices]))
+            linked = {name for names in progress.values() for name in names}
+            matches = []
+            for task in state["journal"]:
+                title = task.get("title")
+                if title not in state.get("tasks", []) or not task.get("steps"):
+                    continue
+                for step in task["steps"]:
+                    relevance = len(terms(step) & evidence)
+                    rank = (
+                        text(title, 36) in linked,
+                        title in objective,
+                        relevance >= 2,
+                        relevance,
+                    )
+                    if any(rank[:3]):
+                        matches.append((rank, text(title, 32), text(step, 56)))
+            if matches:
+                world["activeSteps"] = [[t, s] for _, t, s in sorted(matches, reverse=True)[:2]]
         if state.get("skills"):
             world["skills"] = {
                 k: v

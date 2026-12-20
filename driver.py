@@ -7,7 +7,7 @@ from pathlib import Path
 
 import panel
 import routes
-from context import DecisionCache, Notebook, fingerprint, text
+from context import DecisionCache, Notebook, check_context, fingerprint, text
 from decisions import choose, parse_choice, request
 from usage import Meter
 
@@ -246,6 +246,11 @@ class Driver:
             if count == 1 and state["options"][0]["continue"]
             else f"正在核对 {count} 个回答"
         )
+        rolls, preferred = check_context(state["options"])
+        if preferred:
+            first = rolls[str(preferred[0])]
+            kind = "红" if first["type"] == "red" else "白"
+            hint = f"优先评估{kind}检定 · 成功率 {first['pct']}%"
         panel.update(self, "选答中", action=hint)
         time.sleep(1.25)
         if state != self.read():
@@ -253,7 +258,7 @@ class Driver:
         self.used.add(state["token"])
         options = state["options"]
         origin = node(state)
-        key = (origin, tuple(o["text"] for o in options))
+        key = (origin, tuple((o["text"], (o.get("roll") or {}).get("pct")) for o in options))
         self.visits[key] += 1
         if self.visits[key] > 2:
             self.log("loop", node=origin)
@@ -285,6 +290,11 @@ class Driver:
             if selected["continue"]
             else f"选择「{text(selected['text'], 48)}」"
         )
+        if str(index + 1) in rolls:
+            roll = rolls[str(index + 1)]
+            kind = {"red": "红检定", "white": "白检定"}.get(roll["type"], "检定")
+            chance = f" {roll['pct']}%" if "pct" in roll else ""
+            detail = f"{kind}{chance} · {text(selected['text'], 32)}"
         panel.update(self, "等待回执", action=detail, timer=True)
         deadline = time.monotonic() + 20
         fallback_at = time.monotonic() + 5

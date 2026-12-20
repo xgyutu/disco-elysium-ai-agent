@@ -125,3 +125,34 @@ class Navigation(unittest.TestCase):
         self.assertFalse(self.d.travel_goal or self.d.destination)
         self.assertEqual(self.d.targets(s), [self.person])
         self.assertEqual(self.d.stats["confirmed"], 0)
+
+    def test_flag_match_beats_same_name_and_nearer_npc(self):
+        target = dict(self.person, id=4, text="someone", goals=["晚上再问"], distance=2000)
+        plans, ordered = routes.ranked(self.state, [self.person, target])
+        self.assertEqual(plans[0]["title"], "晚上再问")
+        self.assertEqual(ordered[0], target)
+        self.assertIn("可能推进任务1", routes.menu(self.state, ordered, "")["options"][0]["text"])
+
+    def test_only_active_response_links_are_forwarded(self):
+        s = dict(self.state, options=[dict(goals=["隐藏", "询问卡拉洁"]), dict(seen=True)])
+        data = self.d.book.data(s, dict(speaker="a", line="?", choices=["yes", "no"]))
+        self.assertEqual(data["world"]["progress"], {"1": ["询问卡拉洁"]})
+        self.assertEqual(data["world"]["activeSteps"], [["询问卡拉洁", "找卡拉洁"]])
+        self.assertNotIn("隐藏", str(data))
+
+    def test_high_odds_include_red_and_reopened_white(self):
+        options = [
+            dict(check=True, seen=True, roll=dict(type="white", pct=91)),
+            dict(check=True, roll=dict(type="red", pct=80), goals=["询问卡拉洁"]),
+            dict(check=True, roll=dict(type="white", pct=79)),
+            dict(check=True, roll=dict(type="red")),
+            dict(check=True, roll=dict(type="red", pct=True)),
+        ]
+        data = self.d.book.data(
+            dict(self.state, options=options), dict(speaker="a", line="?", choices=list("abcde"))
+        )
+        self.assertEqual(data["seen"], [1])
+        self.assertEqual(data["world"]["highChance"], [2, 1])
+        self.assertNotIn("pct", data["world"]["rolls"]["4"])
+        self.assertNotIn("pct", data["world"]["rolls"]["5"])
+        self.assertEqual(data["world"]["rolls"]["2"]["type"], "red")

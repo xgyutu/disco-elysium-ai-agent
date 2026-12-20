@@ -144,19 +144,27 @@ static NSDictionary *snapshot(std::map<int, P> &buttons) {
                 !value<bool>(call(b, "IsInteractable"), "Boolean"))
                 continue;
             NSString *label = next ? @"继续" : str(call(item, "get_GetCleanText"));
-            if (!label.length)
+            NSString *plain =
+                [label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (!plain.length || [plain hasPrefix:@"[锁定]"] || [plain hasPrefix:@"[已锁定]"] ||
+                [plain hasPrefix:@"[鎖定]"] || [plain.lowercaseString hasPrefix:@"[locked]"])
                 continue;
             int key = value<int>(call(b, "GetInstanceID"), "Int32");
-            bool check = !next && (value<bool>(call(item, "get_redCheck"), "Boolean") ||
-                                   value<bool>(call(item, "get_whiteCheck"), "Boolean"));
+            bool red = !next && value<bool>(call(item, "get_redCheck"), "Boolean");
+            bool check = red || (!next && value<bool>(call(item, "get_whiteCheck"), "Boolean"));
+            NSDictionary *roll = check ? rollInfo(item, red) : @{};
+            if ([roll[@"locked"] boolValue])
+                continue;
             buttons[key] = b;
-            [options addObject:@{
-                @"id" : @(key),
-                @"text" : label,
-                @"continue" : @(next),
-                @"check" : @(check),
-                @"seen" : @(!next && seenResponse(item))
-            }];
+            [options addObject:[@{
+                         @"id" : @(key),
+                         @"text" : label,
+                         @"continue" : @(next),
+                         @"check" : @(check),
+                         @"roll" : roll,
+                         @"seen" : @(!next && seenResponse(item)),
+                         @"_flags" : next ? [NSSet set] : responseWrites(item)
+                     } mutableCopy]];
         }
         if (options.count)
             break;
@@ -278,7 +286,9 @@ static void tick() {
     if ([now[@"options"] count] || ([now[@"position"] count] && ![now[@"moving"] boolValue]) ||
         (testSaves && [now[@"canSave"] boolValue])) {
         addFacts(now);
-        deepFacts(now);
+        NSMutableDictionary *links = [NSMutableDictionary dictionary];
+        deepFacts(now, links);
+        connectGoals(now, entities, links);
     }
     if (![now isEqual:last]) {
         // A queued choice belongs only to the exact snapshot that produced it.
