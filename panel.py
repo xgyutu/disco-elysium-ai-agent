@@ -235,3 +235,28 @@ class Activity:
         self.pending = None
         self.last = now
         return True
+
+
+def phase_for(state, remaining_targets):
+    """Live availability is independent of the slower narrative summary."""
+    if not state.get("enabled"):
+        return "已暂停"
+    if not state.get("active"):
+        return "等切回"
+    if state.get("loadingSave") or state.get("loading"):
+        return "读档中"
+    if state.get("confirm"):
+        return "等确认"
+    if state.get("inMenu") or state.get("inWorld") is False:
+        return "等开局"
+    if state["status"] == "dialogue":
+        return "选答中" if state.get("options") else "等选项"
+    if state.get("moving"):
+        return "移动中"
+    if remaining_targets > 0:
+        if state.get("canMove") is False:
+            return "等移动"
+        if state.get("nearby"):
+            return "调查中"
+        return "等目标"
+    return "等对白"

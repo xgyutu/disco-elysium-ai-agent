@@ -244,3 +244,12 @@ class SessionTests(unittest.TestCase):
         panel.update(self.driver, "运行中")
         self.assertNotIn("test-only", (self.root / "hud").read_text())
         self.assertNotIn("private-id", (self.root / "hud").read_text())
+
+    def test_live_availability_does_not_change_summary(self):
+        s = dict(active=True, enabled=True, status="idle", canMove=False)
+        self.assertEqual(panel.phase_for(s, 1), "等移动")
+        self.assertEqual(panel.phase_for(dict(s, nearby=[1], canMove=True), 1), "调查中")
+        self.assertEqual(panel.phase_for(s, 0), "等对白")
+        self.assertEqual(panel.phase_for(dict(s, active=False), 1), "等切回")
+        self.assertEqual(panel.phase_for(dict(s, enabled=False), 1), "已暂停")
+        self.assertFalse(self.driver.activity.poll())

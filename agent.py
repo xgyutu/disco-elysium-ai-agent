@@ -194,16 +194,22 @@ def panel_loop(driver, game, sock):
         state = driver.read()
         if driver.checkpoints:
             driver.checkpoints.observe(driver, state)
-        if state.get("loadingSave"):
-            continue
         if state.get("resetMemory") and not last_reset and not driver.checkpoints:
             driver.reset_memory()
         last_reset = bool(state.get("resetMemory"))
         epoch = state.get("epoch", 0)
-        if epoch != changed:
+        phase = panel.phase_for(state, args.explore - len(driver.explored))
+        if blocked != epoch and (epoch != changed or phase != driver.phase):
             changed = epoch
-            panel.update(driver, "运行中" if state.get("enabled") else "已暂停")
-        if not state.get("active") or not state.get("enabled") or blocked == epoch:
+            panel.update(driver, phase)
+        if (
+            not state.get("active")
+            or not state.get("enabled")
+            or blocked == epoch
+            or state.get("loadingSave")
+            or state.get("confirm")
+            or state.get("loadUnknown")
+        ):
             continue
 
         def suspend(label):
