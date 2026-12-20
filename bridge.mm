@@ -119,6 +119,7 @@ static std::vector<P> objects(S ns, S name) {
 #include "checkpoint.inc"
 #include "deep.inc"
 static bool interactive() { return NSApp.active || (testSaves && getenv("DE_TRIAL_BACKGROUND")); }
+#include "advance.inc"
 static NSDictionary *snapshot(std::map<int, P> &buttons) {
     static P manager = klass("PixelCrushers.DialogueSystem", "DialogueManager");
     if (!interactive() || !value<bool>(call(nullptr, "get_hasInstance", manager), "Boolean") ||
@@ -185,7 +186,7 @@ static void tick() {
     ensureHUD();
     static NSDictionary *last;
     static NSString *token;
-    static bool consumed;
+    static bool consumed, advanced, pressedContinue;
     if (!lib) {
         NSString *binary = [NSBundle.mainBundle.privateFrameworksPath
             stringByAppendingPathComponent:@"GameAssembly.dylib"];
@@ -237,6 +238,15 @@ static void tick() {
         if ([now[@"status"] isEqual:@"idle"])
             [now addEntriesFromDictionary:trialState()];
     }
+    if ([now[@"status"] isEqual:@"dialogue"] && enabled) {
+        NSString *prompt = confirmation();
+        if (prompt.length)
+            now[@"confirm"] = @"visible";
+    }
+    P waitingView = nullptr;
+    NSString *advance = advanceSignal(now, waitingView);
+    if (advance)
+        now[@"advance"] = advance;
     std::map<int, P> entities;
     if ([now[@"status"] isEqual:@"idle"] && interactive() &&
         (testSaves || (enabled && getenv("DE_EXPLORE") &&
@@ -253,7 +263,7 @@ static void tick() {
             unlink(path(@"action").fileSystemRepresentation);
         last = now;
         token = NSUUID.UUID.UUIDString;
-        consumed = false;
+        consumed = advanced = pressedContinue = false;
         NSMutableDictionary *out = [now mutableCopy];
         out[@"token"] = token;
         publish(out);
@@ -277,12 +287,31 @@ static void tick() {
         last = nil;
         return;
     }
-    if (consumed || [now[@"loadingSave"] boolValue] || !enabled || !interactive() ||
-        ![a[@"id"] isKindOfClass:NSNumber.class])
+    if (!enabled || !interactive() || [now[@"loadingSave"] boolValue] ||
+        [now[@"loadUnknown"] boolValue] || [now[@"confirm"] length])
+        return;
+    if (a[@"advance"]) {
+        if (advanced || (consumed && !pressedContinue) || ![advance isEqual:a[@"advance"]] || a[@"id"] ||
+            (pressedContinue && !waitingView))
+            return;
+        advanced = consumed = true;
+        if ([advance isEqual:@"intro"])
+            call(nullptr, "WasClicked", klass("", "RedButtonSwitch"));
+        else if ([advance isEqual:@"subtitle"] && waitingView)
+            call(waitingView, "HandleContinueButtonClick");
+        else
+            return;
+        [[NSJSONSerialization dataWithJSONObject:@{@"token" : token, @"advance" : advance}
+                                         options:0
+                                           error:nil] writeToFile:path(@"advance-ack") atomically:YES];
+        return;
+    }
+    if (consumed || ![a[@"id"] isKindOfClass:NSNumber.class])
         return;
     auto it = buttons.find([a[@"id"] intValue]);
     if (it != buttons.end()) {
         consumed = true;
+        pressedContinue = [now[@"options"] count] == 1 && [now[@"options"][0][@"continue"] boolValue];
         call(it->second, "Press", klass("UnityEngine.UI", "Button"));
     } else {
         auto target = entities.find([a[@"id"] intValue]);
@@ -323,8 +352,11 @@ __attribute__((constructor)) static void start() {
                                                       close(controlFD);
                                                       controlFD = -1;
                                                   }
-                                                  if(panelShortcut){[NSEvent removeMonitor:panelShortcut];panelShortcut=nil;}
-                    [hudWindow orderOut:nil];
+                                                  if (panelShortcut) {
+                                                      [NSEvent removeMonitor:panelShortcut];
+                                                      panelShortcut = nil;
+                                                  }
+                                                  [hudWindow orderOut:nil];
                                                   [hudWindow.parentWindow removeChildWindow:hudWindow];
                                                   [t invalidate];
                                                   return;

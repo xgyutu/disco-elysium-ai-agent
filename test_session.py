@@ -1,4 +1,5 @@
 import hashlib
+import json
 import socket
 import tempfile
 import unittest
@@ -9,7 +10,15 @@ from unittest.mock import patch
 import panel
 import trial
 from context import MAX_DATA, Notebook, compact
-from decisions import ZHIPU_MODEL, ZHIPU_URL, count_usage, estimate_yuan, payload
+from decisions import (
+    ZHIPU_MODEL,
+    ZHIPU_URL,
+    ReplyTruncated,
+    count_usage,
+    estimate_yuan,
+    payload,
+    request,
+)
 from driver import Driver, submit
 from usage import Meter
 
@@ -95,9 +104,23 @@ class UsageTests(unittest.TestCase):
         args = options()
         self.assertEqual(payload(args, MENU)["reasoning_effort"], "high")
         self.assertEqual(payload(args, MENU)["thinking"]["type"], "enabled")
+        self.assertEqual(payload(args, MENU)["max_tokens"], 2048)
         args.effort = "medium"
         with self.assertRaises(ValueError):
             payload(args, MENU)
+
+    def test_truncated_answer_is_billed_but_never_used(self):
+        data = dict(
+            usage=dict(prompt_tokens=200, completion_tokens=2048),
+            choices=[dict(finish_reason="length", message=dict(content='{"choice":1}'))],
+        )
+        samples = []
+        with patch("decisions.urllib.request.build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = json.dumps(data).encode()
+            with self.assertRaises(ReplyTruncated):
+                request(options(), "", MENU, samples.append)
+        self.assertEqual(samples, [dict(prompt=200, output=2048)])
 
 
 class SessionTests(unittest.TestCase):
@@ -253,3 +276,232 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(panel.phase_for(dict(s, active=False), 1), "等切回")
         self.assertEqual(panel.phase_for(dict(s, enabled=False), 1), "已暂停")
         self.assertFalse(self.driver.activity.poll())
+
+    def test_timed_status_preserves_the_last_milestone_and_lock(self):
+        def hud():
+            return json.loads((self.root / "hud").read_text())
+
+        self.driver.activity.event("resumed")
+        with patch("panel.time.time", return_value=100):
+            panel.update(self.driver, "思考中", action="智谱正在比较 3 个回答", timer=True)
+        waiting = hud()
+        self.assertEqual(waiting["since"], 100)
+        self.assertIn("3 个回答", waiting["current"])
+        self.assertIn("恢复", waiting["summary"])
+        with patch("panel.time.time", return_value=110):
+            panel.update(self.driver, self.driver.phase)
+            self.assertEqual(hud(), waiting)
+            panel.update(self.driver, "移动中", action="正在走向破窗", timer=True)
+        self.assertEqual(hud()["since"], 110)
+        self.assertEqual(hud()["summary"], waiting["summary"])
+        panel.update(self.driver, "回复截断", True)
+        panel.update(self.driver, self.driver.phase)
+        self.assertEqual(hud()["since"], 0)
+        self.assertTrue(hud()["lock"])
+        self.assertIn("超限", hud()["current"])
+        self.assertEqual(self.driver.meter.calls, 0)
+
+    def test_request_exposes_only_the_progress_label_and_count(self):
+        def respond(args, key, data, usage):
+            report = (self.root / "hud").read_text()
+            self.assertNotIn(self.driver.key, report)
+            self.assertNotIn("窗边", report)
+            self.assertIn("比较 2 个调查目标", report)
+            self.assertGreater(json.loads(report)["since"], 0)
+            usage(dict(prompt=63, output=33, cached=0))
+            return '{"choice":1}'
+
+        with patch("driver.request", side_effect=respond), patch.object(self.driver, "log"):
+            self.driver.ask(dict(STATE, status="idle"), MENU)
+        self.assertEqual(self.driver.meter.calls, 1)
+        info = json.loads((self.root / "hud").read_text())
+        self.assertEqual(info["phase"], "核对中")
+        self.assertEqual(info["since"], 0)
+
+    def test_phase_explains_blockers_and_finished_exploration(self):
+        base = dict(
+            active=True,
+            enabled=True,
+            status="idle",
+            canInvestigate=True,
+            nearby=[dict(text="Ceiling Fan", id=2)],
+        )
+        for changes, expected in [
+            (dict(status="initializing"), "初始化"),
+            (dict(view="LobbyView", loadedData="x", inWorld=False), "读档中"),
+            (dict(view="PauseView"), "等场景"),
+            (dict(status="waiting"), "等选项"),
+            (dict(confirm="yes"), "等确认"),
+            (dict(worldLocked=True), "等操作"),
+            (dict(blockedByOrb=True), "等提示"),
+        ]:
+            self.assertEqual(panel.phase_for(dict(base, **changes), 1), expected)
+        self.assertEqual(panel.phase_for(base, 0, explored=1), "调查完成")
+        self.driver.explored.add(2)
+        self.assertEqual(self.driver.targets(base), [])
+        self.assertEqual(panel.phase_for(base, 1, has_target=False), "等新目标")
+
+    def test_disconnected_panel_ends_without_acting(self):
+        import agent
+
+        game = SimpleNamespace(poll=lambda: None)
+        with (
+            patch("panel.receive", side_effect=ConnectionResetError),
+            patch.object(self.driver, "log") as log,
+        ):
+            agent.panel_loop(self.driver, game, None)
+        log.assert_called_once_with("panel_closed")
+        self.assertFalse((self.root / "action").exists())
+
+    def test_entity_route_is_independent_of_ground_hover(self):
+        s = dict(
+            active=True,
+            enabled=True,
+            status="idle",
+            canMove=False,
+            canInvestigate=True,
+            nearby=[dict(text="Viscal (Broken Window)", id=1)],
+            inWorld=True,
+        )
+        self.assertTrue(panel.can_investigate(s))
+        self.assertEqual(panel.phase_for(s, 1), "调查中")
+        for field in (
+            "worldLocked",
+            "blockedByOrb",
+            "moving",
+            "inMenu",
+            "loading",
+            "loadingSave",
+            "loadUnknown",
+            "confirm",
+        ):
+            self.assertFalse(panel.can_investigate(dict(s, **{field: True})), field)
+        self.assertFalse(panel.can_investigate(dict(s, canInvestigate=False, canMove=True)))
+        self.assertFalse(panel.can_investigate(dict(s, active=False)))
+        self.assertFalse(panel.can_investigate(dict(s, enabled=False)))
+        self.assertFalse(panel.can_investigate(dict(s, status="dialogue")))
+
+    def test_progress_and_model_use_same_goal(self):
+        self.driver.destination = "破窗"
+        panel.update(self.driver, "移动中", action="正在走向破窗", timer=True)
+        start = json.loads((self.root / "hud").read_text())
+        self.assertIn("破窗", start["objective"])
+        self.driver.activity.event("explore", label="Viscal (Broken Window)")
+        self.driver.destination = ""
+
+        def respond(args, key, data, usage):
+            live = json.loads((self.root / "hud").read_text())
+            self.assertEqual(live["objective"], start["objective"])
+            self.assertEqual(data["objective"], live["objective"])
+            self.assertNotEqual(live["current"], start["current"])
+            usage(dict(prompt=200, output=10, cached=0))
+            return '{"choice":1}'
+
+        with patch("driver.request", side_effect=respond), patch.object(self.driver, "log"):
+            self.driver.ask(STATE, MENU)
+        self.driver.activity.event("model", STATE, finished=True)
+        self.assertNotEqual(panel.objective(self.driver), start["objective"])
+        self.assertEqual(self.driver.meter.calls, 1)
+
+    def waiting(self, **changes):
+        state = dict(
+            STATE,
+            status="dialogue",
+            advance="subtitle",
+            options=[],
+            active=True,
+            enabled=True,
+            loadEpoch=1,
+            epoch=1,
+        )
+        state.update(changes)
+        return state
+
+    def test_never_nudge_a_choice_or_a_background_game(self):
+        self.assertIsNotNone(self.driver.advance_key(self.waiting()))
+        for bad in (
+            dict(options=[dict(id=1, check=True, **{"continue": False})]),
+            dict(options=[dict(id=1, **{"continue": False})]),
+            dict(loadingSave=True),
+            dict(loadUnknown=True),
+            dict(confirm="confirm"),
+            dict(active=False),
+            dict(enabled=False),
+            dict(advance="intro"),
+            dict(advance=None),
+            dict(inMenu=True),
+            dict(loading=True),
+        ):
+            self.assertIsNone(self.driver.advance_key(self.waiting(**bad)), bad)
+        self.assertEqual(self.packet(settings=dict(self.config, advance=False)), "ok")
+        self.assertIsNone(self.driver.advance_key(self.waiting()))
+        self.assertFalse((self.root / "action").exists())
+
+    def test_one_nudge_only_after_a_stable_wait(self):
+        s = self.waiting()
+        self.assertEqual(panel.phase_for(s, 1), "等点击")
+        with (
+            patch.object(self.driver, "log"),
+            patch("driver.time.sleep"),
+            patch.object(self.driver, "read", return_value=dict(s, token="changed")),
+        ):
+            self.assertTrue(self.driver.advance(s))
+        self.assertFalse((self.root / "action").exists())
+        with patch.object(self.driver, "log"), patch.object(self.driver, "read", return_value=s):
+            self.assertTrue(self.driver.submit_advance(s))
+            action = self.root / "action"
+            self.assertEqual(
+                json.loads(action.read_text()), dict(token=s["token"], advance="subtitle")
+            )
+            action.unlink()
+            self.assertFalse(self.driver.submit_advance(s))
+            self.assertFalse(self.driver.submit_advance(dict(s, token="different")))
+        self.assertEqual(self.driver.stats["submitted"], 1)
+        self.assertEqual(self.driver.stats["confirmed"], 0)
+        self.assertEqual(self.driver.meter.calls, 0)
+
+    def test_intro_requires_a_receipt_and_state_change(self):
+        s = self.waiting(status="idle", advance="intro")
+        after = dict(s, token="new", advance=None)
+        panel.observe_task(self.driver, s)
+        self.assertIn("清醒", panel.objective(self.driver))
+        panel.write(self.root, "advance-ack", dict(token=s["token"], advance="intro"))
+        with (
+            patch.object(self.driver, "log"),
+            patch("driver.time.sleep"),
+            patch.object(self.driver, "read", side_effect=[s, s, s, after]),
+        ):
+            self.assertTrue(self.driver.advance(s))
+        self.assertEqual(self.driver.stats["confirmed"], 1)
+        self.assertEqual(self.driver.stats["advance"], 1)
+        self.assertFalse(self.driver.book.cards)
+        self.assertEqual(self.driver.meter.calls, 0)
+
+    def test_last_actions_are_bounded_and_reset_with_the_branch(self):
+        a = self.driver.activity
+        a.event("explore", label="Ceiling Fan")
+        a.poll()
+        for n in range(6):
+            a.event("model", STATE, label=f"回答{n}")
+        panel.update(self.driver, "选答中")
+        live = json.loads((self.root / "hud").read_text())
+        self.assertEqual(len(live["lastActions"]), 5)
+        self.assertIn("回答5", live["lastActions"][-1])
+        self.assertIn("吊扇", live["objective"])
+        self.driver.reset_memory()
+        panel.update(self.driver, "已暂停")
+        live = json.loads((self.root / "hud").read_text())
+        self.assertEqual(live["lastActions"], [])
+        for key in ("detail", "summary", "objective"):
+            self.assertNotIn("吊扇", live[key])
+
+    def test_visible_task_is_stable_until_finished(self):
+        current = dict(active=True, status="idle", tasks=["找到房间钥匙", "调查窗户"])
+        panel.observe_task(self.driver, current)
+        self.assertIn("房间钥匙", panel.objective(self.driver))
+        panel.observe_task(self.driver, dict(current, tasks=list(reversed(current["tasks"]))))
+        self.assertIn("房间钥匙", panel.objective(self.driver))
+        panel.observe_task(self.driver, dict(current, tasks=["调查窗户"]))
+        self.assertIn("调查窗户", panel.objective(self.driver))
+        self.driver.reset_memory()
+        self.assertNotIn("调查窗户", panel.objective(self.driver))

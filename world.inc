@@ -11,7 +11,41 @@ static Position position(P obj) {
         throw "position";
     return *static_cast<Position *>(object_unbox(obj));
 }
+// A ground click requires a nav point under the cursor. Interact uses the entity's
+// own destination. Only accept that case when the character is otherwise free.
+static bool readyForEntity(P play, P actor, bool groundMovement) {
+    try {
+        if (!value<bool>(call(play, "get_isActiveAndEnabled"), "Boolean") ||
+            value<bool>(field(play, "isTeleporting"), "Boolean") ||
+            value<bool>(field(play, "EnvironmentTriggerActive"), "Boolean") ||
+            value<int>(call(field(play, "inputLocks"), "get_Count"), "Int32") != 0 ||
+            !value<bool>(call(nullptr, "get_isReady", klass("Sunshine", "AreaManager")), "Boolean") ||
+            value<bool>(field(actor, "movementCommandLock"), "Boolean") ||
+            value<bool>(call(actor, "get_IsDestinationSetBySequence"), "Boolean"))
+            return false;
+        P cam = call(nullptr, "get_Current", klass("FortressOccident", "CameraController"));
+        P nav = call(actor, "get_characterNavigator");
+        P input = first("InputManager", "Voidforge");
+        if (!cam || !nav || !input || value<bool>(call(cam, "get_IsLocked"), "Boolean") ||
+            value<bool>(call(input, "get_IsLoading"), "Boolean") ||
+            !value<bool>(call(nav, "get_isReady"), "Boolean") ||
+            !value<bool>(call(nav, "get_isOnNavMesh"), "Boolean") ||
+            value<bool>(call(nav, "get_hasPath"), "Boolean"))
+            return false;
+        if (groundMovement)
+            return true;
+        P pointer = call(nullptr, "get_pointer", klass("Voidforge", "InputManager"));
+        return pointer && value<bool>(call(pointer, "get_isActive"), "Boolean") &&
+               !call(pointer, "get_navPoint");
+    } catch (S) {
+        return false;
+    }
+}
 static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets) {
+    state[@"canInvestigate"] = @NO;
+    if ([state[@"loadingSave"] boolValue] || [state[@"loadUnknown"] boolValue] ||
+        [state[@"loading"] boolValue] || [state[@"inMenu"] boolValue])
+        return;
     P world = first("World");
     if (!world || !value<bool>(call(world, "get_isRunning"), "Boolean"))
         return;
@@ -23,11 +57,9 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets) 
         return;
     bool canMove = value<bool>(call(play, "get_canMove"), "Boolean");
     bool moving = value<bool>(call(play, "get_isMoving"), "Boolean");
-    if (testSaves) {
-        state[@"worldLocked"] = @(value<bool>(call(play, "IsWorldInputDisabled"), "Boolean"));
-        state[@"blockedByOrb"] = @(value<bool>(
-            call(nullptr, "HasOrbsBlockingTequilaMovement", klass("", "GlobalOrbManager")), "Boolean"));
-    }
+    state[@"worldLocked"] = @(value<bool>(call(play, "IsWorldInputDisabled"), "Boolean"));
+    state[@"blockedByOrb"] = @(value<bool>(
+        call(nullptr, "HasOrbsBlockingTequilaMovement", klass("", "GlobalOrbManager")), "Boolean"));
     state[@"canMove"] = @(canMove);
     state[@"moving"] = @(moving);
     P actor = call(nullptr, "get_Main", klass("FortressOccident", "Character"));
@@ -35,7 +67,11 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets) 
         return;
     Position here = position(call(actor, "get_position"));
     state[@"position"] = @[ @(lround(here.x * 10)), @(lround(here.y * 10)), @(lround(here.z * 10)) ];
-    if (!canMove || moving || !getenv("DE_EXPLORE"))
+    if (moving || [state[@"worldLocked"] boolValue] || [state[@"blockedByOrb"] boolValue] ||
+        !readyForEntity(play, actor, canMove))
+        return;
+    state[@"canInvestigate"] = @YES;
+    if (!getenv("DE_EXPLORE"))
         return;
     NSMutableArray *options = [NSMutableArray array];
     P basic = klass("FortressOccident", "BasicEntity");
@@ -45,7 +81,8 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets) 
         if (!value<bool>(call(entity, "get_isActiveAndEnabled"), "Boolean") ||
             !value<bool>(call(entity, "get_IsAccessible"), "Boolean") ||
             !value<bool>(call(entity, "get_CanInteract"), "Boolean") ||
-            !value<bool>(call(entity, "get_HasDialogue"), "Boolean"))
+            !value<bool>(call(entity, "get_HasDialogue"), "Boolean") ||
+            !value<bool>(call(entity, "CanPlayDialogue"), "Boolean"))
             continue;
         Position there = position(call(entity, "get_InteractionCenterPoint"));
         float dist = hypotf(here.x - there.x, here.z - there.z);

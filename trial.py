@@ -49,7 +49,18 @@ def profile(directory):
     return root
 
 
-def launch(root, game, library, session, auto, background=False, explore=False, panel_fd=None):
+def launch(
+    root,
+    game,
+    library,
+    session,
+    auto,
+    background=False,
+    explore=False,
+    panel_fd=None,
+    *,
+    start_enabled=False,
+):
     root = profile(root)
     real = Path.home().resolve()
     saves = root / DATA / "SaveGames"
@@ -91,7 +102,9 @@ def launch(root, game, library, session, auto, background=False, explore=False, 
         f"DYLD_INSERT_LIBRARIES={library}",
     ]
     if panel_fd is not None:
-        command += ["DE_PAUSED=1", f"DE_PANEL_FD={panel_fd}", "DE_EXPLORE=1"]
+        if not start_enabled:
+            command.append("DE_PAUSED=1")
+        command += [f"DE_PANEL_FD={panel_fd}", "DE_EXPLORE=1"]
     if explore:
         command += ["DE_EXPLORE=1"]
     if background:
@@ -231,7 +244,7 @@ def ready(state):
     return (
         state.get("running")
         and state.get("view") == "ClearView"
-        and state.get("canMove")
+        and state.get("canInvestigate", state.get("canMove"))
         and not state.get("moving")
         and state.get("canSave")
         and not state.get("confirm")
@@ -265,7 +278,7 @@ def close(driver, game):
         state = driver.read()
         if state.get("pid") == game.pid:
             control(driver, state, "quit")
-        game.wait(timeout=8)
+        game.wait(timeout=30)
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired):
         if game.poll() is None:
             game.terminate()

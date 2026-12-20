@@ -191,12 +191,12 @@ def signature(p):
     return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
 
-def find_slot(candidates, state):
+def matching_slots(candidates, state):
     """Require a unique engine identifier. Never assume the newest slot was loaded."""
     name = state.get("loadedName")
     data = state.get("loadedData")
     if not (name or data):
-        return None
+        return []
     matches = []
     for slot in candidates:
         if slot.is_symlink() or not slot.is_file():
@@ -217,7 +217,28 @@ def find_slot(candidates, state):
             except (zipfile.BadZipFile, OSError, UnicodeError, RuntimeError):
                 continue
         matches.append(slot)
+    return matches
+
+
+def find_slot(candidates, state):
+    matches = matching_slots(candidates, state)
     return matches[0] if len(matches) == 1 else None
+
+
+def shared_history(candidates, state, store):
+    """An ambiguous load is safe only when every complete archive has the same known history."""
+    slots = matching_slots(candidates, state)
+    if not slots:
+        return None
+    try:
+        book = store.read(slots[0])
+        if len(slots) > 1 and (
+            not book.cards or any(store.read(p).cards != book.cards for p in slots[1:])
+        ):
+            return None
+        return book
+    except (OSError, ValueError):
+        return None
 
 
 class Checkpoints:
@@ -233,6 +254,8 @@ class Checkpoints:
         self.last_scan = 0
         self.pending = False
         self.last_lookup = None
+        self.last_data = None
+        self.was_running = False
 
     def scan(self):
         files = {}
@@ -244,11 +267,43 @@ class Checkpoints:
                 continue
         return files
 
+    def finish(self, driver):
+        """Catch a single exit autosave before clearing the previous branch.
+
+        Never attach based on the latest filename alone. This last-moment fallback
+        requires the exact payload already identified by the running game.
+        """
+        if not self.was_running or not self.last_data or not driver.book.cards:
+            return
+        current = self.scan()
+        changed = [p for p, sig in current.items() if self.baseline.get(p) != sig]
+        if len(changed) != 1 or not changed[0].name.startswith("AutoSave,"):
+            return
+        slot = changed[0]
+        if not find_slot(changed, dict(loadedData=self.last_data)):
+            return
+        try:
+            with zipfile.ZipFile(slot) as archive:
+                if (
+                    sum(i.file_size for i in archive.infolist()) > 64 * 1024 * 1024
+                    or archive.testzip()
+                ):
+                    return
+            if signature(slot) != current[slot]:
+                return
+            self.store.put(slot, driver.book)
+            self.baseline[slot] = current[slot]
+            driver.log("exit_checkpoint", records=len(driver.book.cards))
+        except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
+            return
+
     def observe(self, driver, state):
         if state.get("loadUnknown"):
             if self.epoch is not None:
                 driver.reset_memory()
             self.epoch = None
+            self.was_running = False
+            self.last_data = None
             self.resolved = False
             return
         if "loadEpoch" not in state:
@@ -262,7 +317,16 @@ class Checkpoints:
             self.pending = True
         if self.epoch != epoch:
             if self.epoch is not None:
+                if (
+                    not state.get("inWorld")
+                    and not state.get("loadingSave")
+                    and not (state.get("loadedName") or state.get("loadedData"))
+                ):
+                    self.finish(driver)
                 driver.reset_memory()
+            self.last_lookup = None
+            self.last_data = None
+            self.was_running = False
             self.epoch = epoch
             self.baseline = self.scan()
             self.changes.clear()
@@ -271,16 +335,19 @@ class Checkpoints:
                 state.get("loadedName") or state.get("loadedData")
             )
         if state.get("loadingSave"):
+            self.was_running = False
             self.pending = True
             return
         if not state.get("inWorld"):
             return
+        self.was_running = True
+        self.last_data = state.get("loadedData") or self.last_data
         lookup = (epoch, state.get("loadedName"), state.get("loadedData"))
         if not self.resolved and self.pending and lookup != self.last_lookup:
             self.last_lookup = lookup
-            slot = find_slot(self.baseline, state)
-            if slot:
-                driver.book = self.store.read(slot)
+            book = shared_history(self.baseline, state, self.store)
+            if book is not None:
+                driver.book = book
                 if driver.book.cards:
                     driver.activity.event("resumed")
                 driver.log("restored", records=len(driver.book.cards))

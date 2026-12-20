@@ -2,7 +2,9 @@
 
 import json
 import math
+import time
 
+from context import text
 from decisions import ZHIPU_MODEL, ZHIPU_URL
 from usage import ratio
 
@@ -28,6 +30,7 @@ def initial(args):
         limit=args.limit,
         requests=args.max_requests,
         solo=not args.ask_single,
+        advance=getattr(args, "advance", True),
         budget=args.budget_usd or 0,
         priced=args.model == ZHIPU_MODEL and args.url == ZHIPU_URL,
     )
@@ -36,7 +39,11 @@ def initial(args):
 def valid(config, original):
     if not isinstance(config, dict) or set(config) != set(original):
         return False
-    if type(config["solo"]) is not bool or config["priced"] is not original["priced"]:
+    if (
+        type(config["advance"]) is not bool
+        or type(config["solo"]) is not bool
+        or config["priced"] is not original["priced"]
+    ):
         return False
     if config["goal"] not in tuple(GOALS) or config["effort"] not in ("low", "high", "max"):
         return False
@@ -73,14 +80,123 @@ def apply(driver, config):
     args.explore = config["explore"]
     args.limit = config["limit"]
     args.ask_single = not config["solo"]
+    args.advance = config["advance"]
+    driver.goal_key = config["goal"]
     driver.meter.limit = config["requests"]
     driver.meter.budget = config["budget"] or None
 
 
-def update(driver, phase, lock=False):
+MESSAGES = {
+    "运行中": "正在读取游戏状态",
+    "待命": "设置已应用，点开启继续",
+    "已暂停": "已停止操作，点开启继续",
+    "等切回": "游戏在后台，切回后继续",
+    "读档中": "加载场景和存档记忆",
+    "初始化": "等待游戏启动完成",
+    "等确认": "请先处理游戏里的确认框",
+    "等开局": "请读档或开始新游戏",
+    "等移动": "游戏暂未允许角色移动",
+    "等点击": "检测到游戏在等继续",
+    "继续中": "已点继续，等游戏确认",
+    "请手动": "未能推进，请手动点一次",
+    "核对中": "正在校验模型选择",
+    "等对白": "等对话，或在设置中开启调查",
+    "调查完成": "可在设置中增加调查数",
+    "等提示": "请先处理角色身旁的提示",
+    "等操作": "游戏暂时锁定了场景操作",
+    "等目标": "附近没有可调查的对话物件",
+    "等选项": "等待游戏显示可用选项",
+    "调查中": "正在检查可调查的物件",
+    "选答中": "正在核对对话选项",
+    "移动中": "正在走向调查目标",
+    "需接管": "未确认进展，请手动接管",
+    "连接失败": "请求失败，检查网络后重试",
+    "已达上限": "请检查费用或请求上限",
+    "操作上限": "已达步数上限，可在设置调整",
+    "待配置": "请点齿轮填写 API Key",
+    "回复截断": "输出超限，已暂停。可调低档位",
+    "回复异常": "未收到有效选项，已暂停",
+    "接口 401": "鉴权未通过，请检查密钥",
+    "接口 429": "智谱限流，请稍后手动重试",
+    "等待回执": "已提交选择，等待游戏确认",
+    "待核对": "游戏状态已变化，放弃旧选择",
+    "不可识别": "未能读取游戏状态，暂停操作",
+    "等场景": "请先回到可自由行动的场景",
+    "等新目标": "附近已查完，请换个位置",
+}
+
+TARGET_NAMES = {
+    "Viscal (Broken Window)": "破窗",
+    "Bathroom Mirror": "浴室镜子",
+    "Ceiling Fan": "吊扇",
+}
+
+
+def target_name(label):
+    return TARGET_NAMES.get(label, "房间物件")
+
+
+def objective(driver):
+    """Present the task being pursued, without asking a model to explain itself."""
+    name = getattr(driver, "destination", "") or driver.activity.subject
+    if name:
+        return {
+            "破窗": "调查破窗，查明碎裂原因",
+            "浴室镜子": "检查镜子，了解自己的状况",
+            "吊扇": "检查吊扇，寻找线索",
+        }.get(name, "检查房间物件，寻找线索")
+    if getattr(driver, "opening", False):
+        return "先清醒过来，弄清处境"
+    mode = getattr(driver, "goal_key", "default")
+    if mode != "default":
+        return {
+            "clues": "调查环境，收集破案线索",
+            "safe": "稳妥推进，保护体力和士气",
+            "talk": "和平交流，追问新线索",
+        }[mode]
+    if getattr(driver, "task_title", ""):
+        return "推进任务 · " + driver.task_title
+    if getattr(driver, "location_goal", False):
+        return "调查周围，寻找案件线索"
+    return "根据任务和已知线索推进案件"
+
+
+def observe_task(driver, state):
+    if state.get("active") and not state.get("loadingSave"):
+        if state.get("advance") == "intro" or state.get("intro", {}).get("introClick"):
+            driver.opening = True
+        elif state.get("status") == "idle" and state.get("canInvestigate"):
+            driver.opening = False
+        if "tasks" in state:
+            titles = [text(v, 50) for v in state["tasks"] if isinstance(v, str) and v.strip()]
+            if driver.task_title not in titles:
+                driver.task_title = titles[0] if titles else ""
+        driver.location_goal = bool(
+            driver.args.explore > len(driver.explored) and state.get("nearby")
+        )
+
+
+def update(driver, phase, lock=None, *, action=None, timer=False):
+
     if not getattr(driver.args, "panel", False):
         return
     driver.activity.poll()
+    if lock is None:
+        lock = phase == driver.phase and getattr(driver, "locked", False)
+    driver.locked = lock
+    if action is None and phase == driver.phase and hasattr(driver, "action_line"):
+        action = driver.action_line
+        timer = bool(driver.phase_since)
+    action = action or MESSAGES.get(phase, "接口异常，请检查设置")
+    if not timer:
+        driver.phase_since = 0
+    elif (
+        phase != driver.phase
+        or action != getattr(driver, "action_line", "")
+        or not getattr(driver, "phase_since", 0)
+    ):
+        driver.phase_since = time.time()
+    driver.action_line = action
     driver.phase = phase
     info = driver.meter.summary()
     write(
@@ -88,14 +204,19 @@ def update(driver, phase, lock=False):
         "hud",
         dict(
             phase=phase,
+            objective=objective(driver),
+            current=action,
+            since=driver.phase_since,
             lock=lock,
             memories=len(getattr(driver.book, "cards", [])),
             lastUSD=driver.meter.rows[-1].get("usd") if driver.meter.rows else None,
             calls=info["calls"],
             usd=info.get("usd"),
             unknown=info["unknown_usage"],
-            partial=info["calls"] != info["cache_covered_calls"],
+            partial=len(driver.meter.rows) != info["cache_covered_calls"],
             steps=driver.stats["confirmed"],
+            lastActions=driver.activity.last_actions,
+            recentCache=recent(driver.meter.rows),
             summary=driver.activity.shown,
             detail=getattr(driver.activity, "detail", driver.activity.shown),
         ),
@@ -184,6 +305,7 @@ class Activity:
         self.last = None
         self.pending = None
         self.shown = "等待游戏进展。"
+        self.last_actions = []
         self.subject = ""
         self.lines = 0
         self.answers = 0
@@ -192,14 +314,28 @@ class Activity:
         self.pending = (short, detail or short)
 
     def event(self, kind, state=None, label="", finished=False):
+        item = None
         if kind == "explore":
-            self.subject = {
-                "Viscal (Broken Window)": "破窗",
-                "Bathroom Mirror": "浴室镜子",
-                "Ceiling Fan": "吊扇",
-            }.get(label, "房间物件")
+            item = "走近并调查" + target_name(label)
+        elif kind in ("model", "single"):
+            item = "选择「" + text(label, 32) + "」"
+        elif kind == "continue":
+            item = "推进对白"
+        elif kind == "advance":
+            item = "点击开场继续" if label == "intro" else "继续等待中的对白"
+        elif kind == "reset":
+            self.last_actions.clear()
+            self.pending = None
+            self.last = None
+            self.shown = self.detail = "已切换进度，重新观察。"
+        if item:
+            self.last_actions = (self.last_actions + [item])[-5:]
+        if kind == "explore":
+            self.subject = target_name(label)
             self.lines = self.answers = 0
-            self.queue("正在调查" + self.subject + "。", "已走近" + self.subject + "。正在调查。")
+            self.queue(
+                "已开始调查" + self.subject + "。", "已走近" + self.subject + "。正在调查。"
+            )
         elif kind in ("model", "single", "continue"):
             self.lines += 1
             if kind != "continue":
@@ -212,7 +348,7 @@ class Activity:
                 self.subject = ""
             elif self.lines == 1 and not self.subject:
                 who = speaker if speaker and len(speaker) <= 8 else "当前角色"
-                self.queue(f"正在与{who}交谈。")
+                self.queue(f"已开始与{who}交谈。")
             elif kind == "model" and self.answers and self.answers % 4 == 0:
                 task = "调查" + self.subject if self.subject else "对话"
                 self.queue(f"{task}中，已回答 {self.answers} 次。")
@@ -223,7 +359,6 @@ class Activity:
         elif kind == "reset":
             self.subject = ""
             self.lines = self.answers = 0
-            self.queue("已切换进度，重新观察。")
 
     def poll(self):
         if not self.pending:
@@ -237,26 +372,69 @@ class Activity:
         return True
 
 
-def phase_for(state, remaining_targets):
+def can_investigate(state):
+    if (
+        state.get("loadingSave")
+        or state.get("loadUnknown")
+        or state.get("loading")
+        or state.get("worldLocked")
+        or state.get("blockedByOrb")
+        or state.get("confirm")
+        or state.get("moving")
+        or state.get("inMenu")
+        or state.get("inWorld") is False
+        or state.get("status") != "idle"
+        or not state.get("active", True)
+        or state.get("enabled") is False
+    ):
+        return False
+    return bool(state.get("canInvestigate", state.get("canMove", False)))
+
+
+def phase_for(state, remaining_targets, *, explored=0, has_target=True):
     """Live availability is independent of the slower narrative summary."""
     if not state.get("enabled"):
         return "已暂停"
     if not state.get("active"):
         return "等切回"
-    if state.get("loadingSave") or state.get("loading"):
+    if state.get("loadUnknown"):
+        return "不可识别"
+    if state.get("status") == "initializing":
+        return "初始化"
+    if (
+        state.get("loadingSave")
+        or state.get("loading")
+        or (
+            not state.get("inWorld")
+            and state.get("view") == "LobbyView"
+            and (state.get("loadedData") or state.get("loadedName"))
+        )
+    ):
         return "读档中"
     if state.get("confirm"):
         return "等确认"
+    if state.get("advance") and not state.get("options"):
+        return "等点击"
     if state.get("inMenu") or state.get("inWorld") is False:
         return "等开局"
+    if state["status"] == "waiting":
+        return "等选项"
     if state["status"] == "dialogue":
         return "选答中" if state.get("options") else "等选项"
     if state.get("moving"):
         return "移动中"
     if remaining_targets > 0:
-        if state.get("canMove") is False:
+        if state.get("blockedByOrb"):
+            return "等提示"
+        if state.get("worldLocked"):
+            return "等操作"
+        if state.get("view") and state["view"] != "ClearView":
+            return "等场景"
+        if not can_investigate(state):
             return "等移动"
         if state.get("nearby"):
-            return "调查中"
+            return "调查中" if has_target else "等新目标"
         return "等目标"
+    if explored:
+        return "调查完成"
     return "等对白"

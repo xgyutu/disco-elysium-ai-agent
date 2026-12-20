@@ -4,4 +4,5 @@ cd -- "${0:A:h}"
 umask 077
 echo "隔离模式。请选择继续游戏，或新建测试角色。正式存档目录不可读写。"
 echo "点游戏窗口左上角的齿轮配置密钥和调查目标。"
-exec /usr/bin/python3 agent.py --trial-panel ../AI-Trial --explore 1
+echo "点开启后，默认最多自动调查 3 个附近物件。可在齿轮中调整或关闭。"
+exec /usr/bin/python3 agent.py --trial-panel ../AI-Trial --explore 3

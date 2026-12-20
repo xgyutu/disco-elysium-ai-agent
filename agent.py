@@ -16,7 +16,7 @@ from pathlib import Path
 import panel
 import trial
 from context import Notebook
-from decisions import ZHIPU_MODEL, ZHIPU_URL, check_url
+from decisions import ZHIPU_MODEL, ZHIPU_URL, ReplyTruncated, check_url
 from driver import Driver, playable
 from memory import Checkpoints, Store
 from usage import CNY_PER_USD
@@ -98,7 +98,6 @@ def launch(args, folder, panel_fd=None):
 
 def pilot(args, driver, game):
     saved = None
-    opened_intro = False
     if args.profile:
         trial.bootstrap(driver, game, args.resume_trial is not None)
         if args.resume_trial:
@@ -122,16 +121,10 @@ def pilot(args, driver, game):
             continue
         if args.profile and time.monotonic() > deadline:
             raise TimeoutError("测试实例长时间没有确认进展")
-        if (
-            args.new_trial
-            and not opened_intro
-            and state.get("intro", {}).get("introClick")
-            and not state.get("loading")
-            and not state.get("confirm")
-        ):
-            time.sleep(1)
-            if trial.control(driver, state, "intro"):
-                opened_intro = True
+        panel.observe_task(driver, state)
+        if state.get("advance") and not state.get("options"):
+            if not driver.advance(state):
+                raise RuntimeError("未能确认继续，请手动接管")
             continue
         if args.new_trial and not saved and trial.ready(state) and driver.stats["confirmed"]:
             saved = trial.save(driver, game)
@@ -186,22 +179,48 @@ def panel_loop(driver, game, sock):
     changed = None
     while game.poll() is None:
         time.sleep(0.2)
-        panel.receive(driver, sock)
+        try:
+            panel.receive(driver, sock)
+        except (ConnectionResetError, BrokenPipeError, ConnectionRefusedError):
+            # The game can close its end of the panel socket just before process exit.
+            driver.log("panel_closed")
+            return
         if driver.activity.poll():
             panel.update(driver, driver.phase)
         if not (driver.folder / "state").exists():
             continue
         state = driver.read()
+        previous_objective = panel.objective(driver)
+        previous_book = driver.book
         if driver.checkpoints:
             driver.checkpoints.observe(driver, state)
         if state.get("resetMemory") and not last_reset and not driver.checkpoints:
             driver.reset_memory()
         last_reset = bool(state.get("resetMemory"))
+        panel.observe_task(driver, state)
         epoch = state.get("epoch", 0)
-        phase = panel.phase_for(state, args.explore - len(driver.explored))
-        if blocked != epoch and (epoch != changed or phase != driver.phase):
+        phase = panel.phase_for(
+            state,
+            args.explore - len(driver.explored),
+            explored=len(driver.explored) if args.explore else 0,
+            has_target=bool(driver.targets(state)),
+        )
+        if not state.get("enabled") and blocked is not None and epoch == blocked + 1:
+            continue
+        if blocked != epoch and (
+            epoch != changed
+            or phase != driver.phase
+            or driver.book is not previous_book
+            or panel.objective(driver) != previous_objective
+        ):
             changed = epoch
-            panel.update(driver, phase)
+            panel.update(
+                driver,
+                phase,
+                False,
+                timer=phase
+                in ("初始化", "等点击", "等移动", "读档中", "等选项", "移动中", "等操作"),
+            )
         if (
             not state.get("active")
             or not state.get("enabled")
@@ -215,6 +234,7 @@ def panel_loop(driver, game, sock):
         def suspend(label):
             nonlocal blocked
             blocked = epoch
+            driver.destination = ""
             driver.log("suspend", reason=label)
             panel.update(driver, label, True)
 
@@ -225,14 +245,19 @@ def panel_loop(driver, game, sock):
             suspend("操作上限")
             continue
         try:
-            if playable(state) and state["token"] not in driver.used:
+            if phase == "等点击":
+                if not driver.advance(state):
+                    suspend("请手动")
+            elif phase == "选答中" and playable(state) and state["token"] not in driver.used:
                 if not driver.step(state):
                     suspend("需接管")
-            elif state.get("nearby") and len(driver.explored) < args.explore:
+            elif phase == "调查中":
                 if not driver.explore(state):
                     suspend("需接管")
         except urllib.error.HTTPError as err:
             suspend(f"接口 {err.code}")
+        except ReplyTruncated:
+            suspend("回复截断")
         except (ValueError, KeyError, TypeError, IndexError):
             suspend("回复异常")
         except (TimeoutError, urllib.error.URLError):
@@ -271,6 +296,8 @@ def run(args, key, folder):
         if args.panel:
             with sock:
                 panel_loop(driver, game, sock)
+            if driver.checkpoints:
+                driver.checkpoints.finish(driver)
             return
         print(
             "测试模式 · Ctrl+C 停止本次测试" if args.profile else "Ctrl+C 停止助手，游戏保持运行",

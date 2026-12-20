@@ -159,3 +159,40 @@ class RecallTest(unittest.TestCase):
         self.assertEqual(data["choices"], ["新选项", "离开"])
         with self.assertRaises(ValueError):
             self.book.data(turn(2), dict(line="", speaker="A", choices=["A" * 7000]))
+
+    def test_exit_autosave_uses_known_payload_before_reset(self):
+        original = self.slot("A")
+        self.book.confirm(turn(1), "model", "检查包裹")
+        self.store.put(original, self.book)
+        tracker = Checkpoints(self.saves, self.store)
+        driver = SimpleNamespace(book=Notebook(), activity=Mock(), log=Mock())
+        driver.reset_memory = lambda: setattr(driver, "book", Notebook())
+        tracker.observe(driver, dict(loadEpoch=1, inWorld=True, loadedData=digest(b"{}")))
+        self.assertEqual(len(driver.book.cards), 1)
+        auto = self.slot("AutoSave, here")
+        before = auto.read_bytes()
+        tracker.observe(driver, dict(loadEpoch=2, inWorld=False))
+        self.assertFalse(driver.book.cards)
+        self.assertEqual(self.store.read(auto).cards, self.book.cards)
+        self.assertEqual(before, auto.read_bytes())
+        tracker.observe(driver, dict(loadEpoch=3, inWorld=True, loadedData=digest(b"{}")))
+        self.assertEqual(driver.book.cards, self.book.cards)
+
+    def test_disagreeing_histories_and_unknown_exit_are_not_linked(self):
+        from memory import shared_history
+
+        a = self.slot("A")
+        b = self.slot("B")
+        self.book.confirm(turn(1), "model", "旧任务")
+        self.store.put(a, self.book)
+        known = dict(loadedData=digest(b"{}"))
+        self.assertIsNone(shared_history([a, b], known, self.store))
+        self.book.confirm(turn(2), "model", "新任务")
+        self.store.put(b, self.book)
+        self.assertIsNone(shared_history([a, b], known, self.store))
+        driver = SimpleNamespace(book=Notebook(), activity=Mock(), log=Mock())
+        tracker = Checkpoints(self.saves, self.store)
+        tracker.observe(driver, dict(loadEpoch=1, inWorld=True, loadedName=digest(b"A"), **known))
+        auto = self.slot("AutoSave, elsewhere", b'{"other":1}')
+        tracker.finish(driver)
+        self.assertFalse(self.store.read(auto).cards)

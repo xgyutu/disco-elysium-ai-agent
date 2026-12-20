@@ -92,7 +92,7 @@ class Notebook(Evidence):
     def branch_key(state):
         return fingerprint([state.get("conversation"), state.get("node"), state.get("line")])
 
-    def data(self, state, menu, goal=""):
+    def data(self, state, menu, goal="", objective=""):
         # Never truncate a current choice, because a missing qualifier can change its meaning.
         choices = [" ".join(TAG.sub("", o).split()) for o in menu["choices"]]
         if not choices or not all(choices) or len(choices) > 32:
@@ -123,6 +123,7 @@ class Notebook(Evidence):
             }
         recalled = self.recall(state, menu, goal, len(self.recent))
         result = dict(
+            objective=text(objective, 64),
             earlier=self.past[:],
             history=self.recent[:],
             related=recalled,
