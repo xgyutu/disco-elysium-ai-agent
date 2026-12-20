@@ -3,3 +3,20 @@ __pycache__/
 *.log
 .env*
 .DS_Store
+
+# Test data, reports and local credentials
+*.jsonl
+usage-*.json
+*.partial
+*.ntwtf.zip
+*.ntwtf.lua
+*.states.lua
+*.ntwtf.json
+trial-memory.json
+Library/
+.disco-agent-trial-v1
+*.key
+
+*.sqlite3*
+AssistantMemory/
+.ruff_cache/
