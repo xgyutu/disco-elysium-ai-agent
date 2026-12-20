@@ -289,7 +289,8 @@ static void tick() {
     NSData *raw = [NSData dataWithContentsOfFile:path(@"action")];
     std::map<int, P> entities;
     if ([now[@"status"] isEqual:@"idle"] && interactive() &&
-        (testSaves || (resumed && !controlEpoch && [now[@"inWorld"] boolValue]) ||
+        (testSaves || (!enabled && controlFD >= 0 && [now[@"inWorld"] boolValue]) ||
+         (resumed && !controlEpoch && [now[@"inWorld"] boolValue]) ||
          (enabled && getenv("DE_EXPLORE") &&
           (controlFD < 0 || [hudView.config[@"explore"] isEqual:@"unlimited"] ||
            [hudView.config[@"explore"] intValue] > 0))))

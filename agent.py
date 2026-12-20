@@ -213,6 +213,30 @@ def panel_loop(driver, game, sock):
             driver.reset_memory()
         last_reset = bool(state.get("resetMemory"))
         panel.observe_task(driver, state)
+        if driver.wiki_plan and (
+            driver.wiki_plan_epoch != state.get("loadEpoch")
+            or ("tasks" in state and driver.wiki_plan["task"] not in state["tasks"])
+        ):
+            driver.wiki_plan = None
+            driver.wiki_plan_text = "任务状态已变化，请重新规划"
+            panel.update(driver, driver.phase)
+        if driver.wiki_plan_requested:
+            driver.wiki_plan_requested = False
+            driver.wiki_plan = None
+            driver.wiki_plan_text = "正在结合任务和 Wiki 规划"
+            panel.update(driver, "规划中", action="读取任务状态和离线资料", timer=True)
+            try:
+                driver.make_wiki_plan(state)
+            except (ValueError, KeyError, TypeError, IndexError) as err:
+                driver.wiki_plan_text = str(err)[:100] or "规划回复无效，请重试"
+            except urllib.error.HTTPError as err:
+                driver.wiki_plan_text = f"接口 {err.code}，规划未完成"
+            except (TimeoutError, urllib.error.URLError, disco_vault.KeychainError):
+                driver.wiki_plan_text = "连接或密钥不可用，规划未完成"
+            except RuntimeError:
+                driver.wiki_plan_text = "已达请求或费用上限"
+            panel.update(driver, "待命", action=driver.wiki_plan_text)
+            continue
         epoch = state.get("epoch", 0)
         phase = panel.phase_for(
             state,

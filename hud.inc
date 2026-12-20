@@ -147,8 +147,11 @@ static NSString *amount(id value) {
     drawString(steps, NSMakeRect(174, 32, 49, 19), 12, bright, true);
     if (!self.expanded) {
         drawString(@"目标", NSMakeRect(11, 51, 30, 17), 10.5, ink(0x99ABAD));
-        drawString(self.info[@"objective"] ?: @"根据线索推进案件", NSMakeRect(41, 50, width - 51, 18),
-                   11.5, bright);
+        NSString *plan = self.info[@"wikiPlan"];
+        NSString *objective = plan.length ? plan : (self.info[@"objective"] ?: @"根据线索推进案件");
+        drawString(objective, NSMakeRect(41, 50, width - 94, 18), 11.5, bright);
+        rounded(NSMakeRect(width - 48, 50, 38, 19), 5, ink(0x324C4A));
+        drawString(@"规划", NSMakeRect(width - 42, 51, 28, 17), 10.5, accent);
         drawString(@"当前", NSMakeRect(11, 70, 30, 17), 10.5, ink(0x99ABAD));
         NSString *current = self.info[@"current"] ?: @"正在读取游戏状态";
         NSTimeInterval since = [self.info[@"since"] doubleValue];
@@ -414,6 +417,8 @@ static NSString *amount(id value) {
         NSMutableString *tip =
             [NSMutableString stringWithFormat:@"目标  %@\n当前  %@\n近况  %@", info[@"objective"] ?: @"",
                                               info[@"current"] ?: @"", info[@"detail"] ?: @""];
+        if ([info[@"wikiPlan"] length])
+            [tip appendFormat:@"\n规划  %@", info[@"wikiPlan"]];
         NSArray *actions = info[@"lastActions"];
         if (actions.count) {
             [tip appendString:@"\n\n最近完成"];
@@ -441,7 +446,9 @@ static NSString *amount(id value) {
         char ack[32] = {};
         if (recv(controlFD, ack, 31, MSG_DONTWAIT) > 0) {
             self.pending = NO;
-            if (!strcmp(ack, "ok") || !strcmp(ack, "empty")) {
+            if (!strcmp(ack, "plan")) {
+                self.message = nil;
+            } else if (!strcmp(ack, "ok") || !strcmp(ack, "empty")) {
                 self.hasKey = !strcmp(ack, "ok");
                 NSDictionary *c = readJSON(@"config");
                 if (c) {
@@ -496,6 +503,10 @@ static NSString *amount(id value) {
             setRunning(!enabled);
             self.needsDisplay = YES;
         }
+        return;
+    }
+    if (!self.expanded && p.y >= 50 && p.y < 69 && right >= 10 && right <= 48) {
+        [self send:@{@"command" : @"wiki_plan"}];
         return;
     }
     if (p.y < panelHeight)

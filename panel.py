@@ -247,6 +247,7 @@ def update(driver, phase, lock=None, *, action=None, timer=False):
             recentCache=recent(driver.meter.rows),
             summary=driver.activity.shown,
             detail=getattr(driver.activity, "detail", driver.activity.shown),
+            wikiPlan=getattr(driver, "wiki_plan_text", ""),
         ),
     )
 
@@ -283,6 +284,10 @@ def receive(driver, sock):
         return
     try:
         data = json.loads(raw)
+        if data == {"command": "wiki_plan"}:
+            driver.wiki_plan_requested = True
+            sock.send(b"plan")
+            return
         config = data["settings"]
         target = endpoint(data["url"])
         key = data.get("key", "").strip()

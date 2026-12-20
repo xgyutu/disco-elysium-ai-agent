@@ -25,6 +25,7 @@ FILES = (
     "routes.py",
     "planner.py",
     "reference.py",
+    "wikiplan.py",
     "memory.py",
     "trial.py",
     "steam_entry.py",

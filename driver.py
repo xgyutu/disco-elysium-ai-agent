@@ -9,6 +9,7 @@ import panel
 import planner
 import reference
 import routes
+import wikiplan
 from context import DecisionCache, Notebook, check_context, fingerprint, text
 from decisions import choose, parse_choice, request
 from usage import Meter
@@ -85,6 +86,10 @@ class Driver:
         self.route_visits = {}
         self.route_progress = None
         self.scouted = {}
+        self.wiki_plan = None
+        self.wiki_plan_epoch = None
+        self.wiki_plan_requested = False
+        self.wiki_plan_text = ""
         self.level_attempt = None
 
     def situation(self, state):
@@ -238,6 +243,15 @@ class Driver:
 
     def ask(self, state, menu):
         data = self.book.data(state, menu, self.args.goal, panel.objective(self))
+        if self.wiki_plan and self.wiki_plan_epoch == state.get("loadEpoch"):
+            data["wikiPlan"] = self.wiki_plan
+            from context import MAX_DATA, compact
+
+            for field in ("earlier", "history", "investigated", "related"):
+                while data.get(field) and len(compact(data).encode()) > MAX_DATA:
+                    data[field].pop(0)
+            if len(compact(data).encode()) > MAX_DATA:
+                data.pop("wikiPlan")
         plans = (
             routes.ranked(state, self.targets(state), self.task_title)[0]
             if menu.get("speaker") == "任务规划"
@@ -316,6 +330,39 @@ class Driver:
         if parse_choice(checked, len(data["choices"])):
             self.cache.put(cache_key, result)
         return checked
+
+    def make_wiki_plan(self, state):
+        if not state.get("active") or not state.get("inWorld") or state.get("loadingSave"):
+            raise ValueError("请先切回游戏并读档")
+        if not self.key:
+            raise ValueError("请先配置 API 密钥")
+        data = wikiplan.prepare(state, self.targets(state), self.task_title)
+        self.meter.begin()
+        self.stats["requests"] += 1
+        panel.update(self, "规划中", action="结合任务进度和离线 Wiki 推理", timer=True)
+
+        def usage(tokens):
+            row = self.meter.record(tokens)
+            self.log("usage", **row)
+            self.meter.write(self.stats)
+
+        try:
+            reply = request(self.args, self.key, data, usage)
+        finally:
+            if len(self.meter.rows) < self.meter.calls:
+                usage({})
+        plan = wikiplan.parse(reply, data)
+        after = self.read()
+        if self.situation(state) != self.situation(after) or not after.get("active"):
+            raise ValueError("游戏状态已变化，请重新规划")
+        self.wiki_plan = plan
+        self.wiki_plan_epoch = state.get("loadEpoch")
+        self.task_title = plan["task"]
+        self.wiki_plan_text = (
+            plan["step"] + "\n任务：" + plan["task"] + "\n依据：" + plan["reason"]
+        )
+        self.log("wiki_plan", result="ready")
+        return plan
 
     def advance_key(self, state):
         kind = state.get("advance")
@@ -841,6 +888,9 @@ class Driver:
 
     def reset_memory(self):
         self.level_attempt = None
+        self.wiki_plan = None
+        self.wiki_plan_epoch = None
+        self.wiki_plan_text = ""
         self.book = Notebook()
         self.cache = DecisionCache()
         self.used.clear()
