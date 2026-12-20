@@ -2,8 +2,10 @@
 
 import json
 import math
+import subprocess
 import time
 
+import disco_vault
 from context import text
 from decisions import ZHIPU_MODEL, ZHIPU_URL
 from usage import ratio
@@ -113,6 +115,7 @@ MESSAGES = {
     "连接失败": "请求失败，检查网络后重试",
     "已达上限": "请检查费用或请求上限",
     "操作上限": "已达步数上限，可在设置调整",
+    "钥匙串": "请解锁钥匙串或重新填写密钥",
     "待配置": "请点齿轮填写 API Key",
     "回复截断": "输出超限，已暂停。可调低档位",
     "回复异常": "未收到有效选项，已暂停",
@@ -266,6 +269,10 @@ def receive(driver, sock):
             len(key) > 4096 or not key.isascii() or not all(33 <= ord(c) <= 126 for c in key)
         ):
             raise ValueError
+        remember = data.get("remember", False)
+        if type(remember) is not bool:
+            raise ValueError
+        supplied = bool(key)
         if data.get("clear"):
             key = ""
         elif not key:
@@ -276,6 +283,15 @@ def receive(driver, sock):
             # Never mix incompatible rates or send existing history to another service.
             sock.send(b"locked")
             return
+        if data.get("clear"):
+            if driver.key is disco_vault.SAVED:
+                disco_vault.forget()
+        elif remember and supplied:
+            if target != ZHIPU_URL or driver.args.model != ZHIPU_MODEL:
+                raise ValueError
+            disco_vault.save(key, replace=True)
+            key = disco_vault.SAVED
+            driver.cache.items.clear()
         if target != driver.args.url:
             driver.reset_memory()
             driver.checkpoints = None
@@ -288,9 +304,15 @@ def receive(driver, sock):
         if not driver.meter.priced:
             driver.meter.budget = None
         # Config contains the endpoint and key presence, never the key value.
-        write(driver.folder, "config", dict(settings=config, url=target, hasKey=bool(key)))
+        write(
+            driver.folder,
+            "config",
+            dict(settings=config, url=target, hasKey=bool(key), stored=key is disco_vault.SAVED),
+        )
         sock.send(b"ok" if key else b"empty")
         update(driver, "待命")
+    except (disco_vault.KeychainError, subprocess.SubprocessError, OSError):
+        sock.send(b"keychain")
     except (ValueError, KeyError, TypeError, AttributeError):
         sock.send(b"invalid")
 

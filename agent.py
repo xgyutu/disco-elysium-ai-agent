@@ -13,6 +13,7 @@ import urllib.error
 from datetime import datetime
 from pathlib import Path
 
+import disco_vault
 import panel
 import trial
 from context import Notebook
@@ -53,11 +54,11 @@ def launch_command(game, play, library=None):
     ] + command
 
 
-def launch(args, folder, panel_fd=None):
-    lib = folder / "bridge.dylib"
+def build_bridge(lib, *, universal=False):
     subprocess.run(
         [
-            "clang++",
+            "/usr/bin/clang++",
+            *(["-arch", "arm64", "-arch", "x86_64"] if universal else []),
             "-std=c++17",
             "-fobjc-arc",
             "-dynamiclib",
@@ -70,6 +71,13 @@ def launch(args, folder, panel_fd=None):
         cwd=ROOT,
         check=True,
     )
+
+
+def launch(args, folder, panel_fd=None):
+    lib = getattr(args, "steam_bridge", None)
+    if lib is None:
+        lib = folder / "bridge.dylib"
+        build_bridge(lib)
     if args.profile:
         return trial.launch(
             args.profile, args.game, lib, folder, True, args.background, args.explore, panel_fd
@@ -85,10 +93,10 @@ def launch(args, folder, panel_fd=None):
         env["DE_EXPLORE"] = "1"
     env.update(DE_SESSION=str(folder), SteamAppId="632470")
     return subprocess.Popen(
-        launch_command(args.game, args.play, lib),
+        launch_command(args.game, args.play, lib) + getattr(args, "game_args", []),
         env=env,
         cwd=args.game.parent,
-        start_new_session=True,
+        start_new_session=not hasattr(args, "steam_bridge"),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -254,6 +262,8 @@ def panel_loop(driver, game, sock):
             elif phase == "调查中":
                 if not driver.explore(state):
                     suspend("需接管")
+        except disco_vault.KeychainError:
+            suspend("钥匙串")
         except urllib.error.HTTPError as err:
             suspend(f"接口 {err.code}")
         except ReplyTruncated:
@@ -269,7 +279,20 @@ def panel_loop(driver, game, sock):
                 raise
 
 
+def panel_key(args, key):
+    if (
+        not key
+        and args.panel
+        and args.url == ZHIPU_URL
+        and args.model == ZHIPU_MODEL
+        and disco_vault.available()
+    ):
+        return disco_vault.SAVED
+    return key
+
+
 def run(args, key, folder):
+    key = panel_key(args, key)
     saves = args.profile / trial.DATA / "SaveGames" if args.profile else None
     driver = Driver(args, key, folder, None, saves)
     if args.panel:
@@ -282,7 +305,14 @@ def run(args, key, folder):
             )
             driver.checkpoints = Checkpoints(target, Store(location))
         panel.write(
-            folder, "config", dict(settings=driver.original, url=args.url, hasKey=bool(key))
+            folder,
+            "config",
+            dict(
+                settings=driver.original,
+                url=args.url,
+                hasKey=bool(key),
+                stored=key is disco_vault.SAVED,
+            ),
         )
         panel.update(driver, "已暂停")
         sock, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -292,6 +322,7 @@ def run(args, key, folder):
     else:
         game = launch(args, folder)
     driver.pid = game.pid
+    args.started_game = game
     try:
         if args.panel:
             with sock:

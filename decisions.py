@@ -4,6 +4,7 @@ import json
 import urllib.request
 from urllib.parse import urlsplit
 
+import disco_vault
 from context import compact, text
 
 ZHIPU_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
@@ -106,12 +107,17 @@ class ReplyTruncated(ValueError):
 def request(args, key, data, on_usage=None):
     check_url(args.url)
     body = payload(args, data)
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["Authorization"] = "Bearer " + key
-    req = urllib.request.Request(args.url, compact(body).encode(), headers)
-    with urllib.request.build_opener(NoRedirect).open(req, timeout=55) as r:
-        response = json.loads(r.read(1048576))
+    if key is disco_vault.SAVED:
+        if args.url != ZHIPU_URL or args.model != ZHIPU_MODEL:
+            raise ValueError("钥匙串密钥仅限智谱官方接口和指定模型")
+        response = disco_vault.complete(compact(body).encode())
+    else:
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        req = urllib.request.Request(args.url, compact(body).encode(), headers)
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=55) as r:
+            response = json.loads(r.read(1048576))
     if on_usage:
         on_usage(count_usage(response.get("usage")))
     first = response["choices"][0]

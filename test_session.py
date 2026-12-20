@@ -505,3 +505,88 @@ class SessionTests(unittest.TestCase):
         self.assertIn("调查窗户", panel.objective(self.driver))
         self.driver.reset_memory()
         self.assertNotIn("调查窗户", panel.objective(self.driver))
+
+    def test_saved_key_is_only_available_on_the_official_panel(self):
+        import agent
+        import disco_vault
+
+        args = options()
+        with patch("disco_vault.available", return_value=True) as found:
+            self.assertIs(agent.panel_key(args, ""), disco_vault.SAVED)
+            self.assertEqual(agent.panel_key(args, "explicit"), "explicit")
+            args.url = "https://example.org/glm"
+            self.assertFalse(agent.panel_key(args, ""))
+            args.url = ZHIPU_URL
+            args.model = "something-else"
+            self.assertFalse(agent.panel_key(args, ""))
+            args.model = ZHIPU_MODEL
+            args.panel = False
+            self.assertFalse(agent.panel_key(args, ""))
+            self.assertEqual(found.call_count, 1)
+
+    def test_keychain_is_never_forwarded_to_custom_endpoints(self):
+        import disco_vault
+
+        args = options()
+        with (
+            patch("disco_vault.complete") as native,
+            patch("decisions.urllib.request.build_opener") as opener,
+        ):
+            args.url = "https://example.org/glm"
+            with self.assertRaises(ValueError):
+                request(args, disco_vault.SAVED, MENU)
+            native.assert_not_called()
+            opener.assert_not_called()
+        with patch("disco_vault.save") as save:
+            self.assertEqual(
+                self.packet(key="dummy", remember=True, url="https://example.org/v1"), "invalid"
+            )
+            save.assert_not_called()
+
+    def test_keychain_save_reuse_and_clear(self):
+        import disco_vault
+
+        with patch("disco_vault.save") as save, patch("disco_vault.forget") as forget:
+            self.assertEqual(self.packet(key="temporary-fixture-only", remember=True), "ok")
+            self.assertIs(self.driver.key, disco_vault.SAVED)
+            save.assert_called_once_with("temporary-fixture-only", replace=True)
+            self.assertEqual(self.packet(remember=True), "ok")
+            self.assertIs(self.driver.key, disco_vault.SAVED)
+            settings = json.loads((self.root / "config").read_text())
+            self.assertTrue(settings["stored"])
+            self.assertTrue(settings["hasKey"])
+            self.assertNotIn("temporary-fixture-only", (self.root / "config").read_text())
+            self.assertEqual(self.packet(url="https://some.other.service/v1"), "invalid")
+            self.assertIs(self.driver.key, disco_vault.SAVED)
+            self.assertEqual(self.packet(clear=True), "empty")
+            forget.assert_called_once()
+            self.assertFalse(self.driver.key)
+            self.assertFalse(json.loads((self.root / "config").read_text())["stored"])
+
+    def test_keychain_failure_preserves_active_credential(self):
+        import disco_vault
+
+        with patch("disco_vault.save", side_effect=disco_vault.KeychainError):
+            self.assertEqual(self.packet(key="dummy", remember=True), "keychain")
+        self.assertEqual(self.driver.key, "test-only")
+        self.assertFalse((self.root / "config").exists())
+
+    def test_stored_transport_preserves_billing_and_choice_validation(self):
+        import disco_vault
+
+        reply = dict(
+            choices=[dict(finish_reason="stop", message=dict(content='{"choice":1}'))],
+            usage=dict(
+                prompt_tokens=100,
+                completion_tokens=12,
+                prompt_tokens_details=dict(cached_tokens=30),
+            ),
+        )
+        samples = []
+        with patch("disco_vault.complete", return_value=reply) as native:
+            result = request(options(), disco_vault.SAVED, MENU, samples.append)
+            self.assertEqual(result, '{"choice":1}')
+            body = json.loads(native.call_args.args[0])
+            self.assertEqual(body["model"], ZHIPU_MODEL)
+            self.assertNotIn("Authorization", body)
+            self.assertEqual(samples, [dict(prompt=100, output=12, cached=30)])

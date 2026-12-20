@@ -80,8 +80,8 @@ static NSString *amount(id value) {
 @property(strong) NSSecureTextField *secret;
 @property(strong) NSView *form;
 @property(strong) NSPopUpButton *goal, *effort, *limit, *requests, *explore, *budget;
-@property(strong) NSButton *solo, *autoAdvance, *saveButton;
-@property BOOL expanded, compact, hasKey, pending;
+@property(strong) NSButton *solo, *autoAdvance, *saveButton, *remember;
+@property BOOL expanded, compact, hasKey, pending, stored, confirmClear;
 
 - (void)refresh;
 - (void)setSizeForMode;
@@ -186,7 +186,7 @@ static NSString *amount(id value) {
                                                        amount(self.info[@"lastUSD"])];
         drawString(summary, NSMakeRect(16, 91, width - 25, 17), 11, muted);
         drawString(@"glm-5.3-flash", NSMakeRect(16, 114, 180, 20), 13, bright, false, NSFontWeightBold);
-        drawString(@"只在本次游戏使用密钥", NSMakeRect(159, 115, 166, 19), 11, muted);
+
         drawString(self.message ?: @"应用后保持暂停，点「开启」继续", NSMakeRect(16, 440, 300, 19), 11,
                    amber);
     }
@@ -242,6 +242,13 @@ static NSString *amount(id value) {
     self.expanded = YES;
     self.compact = NO;
     [self.form removeFromSuperview];
+    self.confirmClear = NO;
+    [self.remember removeFromSuperview];
+    self.remember = [NSButton checkboxWithTitle:@"保存到钥匙串" target:nil action:nil];
+    self.remember.frame = NSMakeRect(167, 109, 134, 25);
+    self.remember.state = self.stored ? NSControlStateValueOn : NSControlStateValueOff;
+    self.remember.toolTip = @"仅用于智谱官方接口。更新需重新输入。要删除已保存的 Key，点清除密钥。";
+    [self addSubview:self.remember];
     [self setSizeForMode];
     self.form = [[NSView alloc] initWithFrame:NSMakeRect(16, 139, 284, 356)];
     [self addSubview:self.form];
@@ -257,7 +264,8 @@ static NSString *amount(id value) {
     [self.form addSubview:self.address];
     [self label:@"API Key" y:275];
     self.secret = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(92, 274, 192, 25)];
-    self.secret.placeholderString = self.hasKey ? @"已设置，留空保留" : @"输入后点应用";
+    self.secret.placeholderString =
+        self.stored ? @"钥匙串已填，留空保留" : (self.hasKey ? @"本次已填，留空保留" : @"输入后点应用");
     self.secret.font = [NSFont systemFontOfSize:12];
     self.secret.bezelStyle = NSTextFieldRoundedBezel;
     [self.form addSubview:self.secret];
@@ -320,6 +328,8 @@ static NSString *amount(id value) {
         [self.window makeFirstResponder:self.secret];
 }
 - (void)closeForm {
+    self.confirmClear = NO;
+    [self.remember removeFromSuperview];
     self.secret.stringValue = @"";
     [self.window makeFirstResponder:nil];
     self.expanded = NO;
@@ -352,11 +362,30 @@ static NSString *amount(id value) {
         @"advance" : @(self.autoAdvance.state == NSControlStateValueOn),
         @"priced" : self.config[@"priced"]
     };
-    [self send:@{@"settings" : settings, @"url" : url, @"key" : key}];
+    self.confirmClear = NO;
+    BOOL remember = self.remember.state == NSControlStateValueOn;
+    if (self.stored && !remember && !key.length) {
+        self.message = @"要移除已存 Key，请点「清除密钥」";
+        self.needsDisplay = YES;
+        return;
+    }
+    if (remember && ![url isEqual:@"https://open.bigmodel.cn/api/paas/v4/chat/completions"]) {
+        self.message = @"其他地址请取消「保存到钥匙串」";
+        self.needsDisplay = YES;
+        return;
+    }
+    [self send:@{@"settings" : settings, @"url" : url, @"key" : key, @"remember" : @(remember)}];
 }
 - (void)clearKey:(id)sender {
     if (self.pending)
         return;
+    if (self.stored && !self.confirmClear) {
+        self.confirmClear = YES;
+        self.message = @"再点一次清除，删除钥匙串中的此密钥";
+        self.needsDisplay = YES;
+        return;
+    }
+    self.confirmClear = NO;
     [self send:@{@"settings" : self.config, @"url" : self.url, @"clear" : @YES}];
 }
 - (void)send:(NSDictionary *)packet {
@@ -409,13 +438,15 @@ static NSString *amount(id value) {
                 NSDictionary *c = readJSON(@"config");
                 if (c) {
                     self.config = c[@"settings"];
+                    self.stored = [c[@"stored"] boolValue];
                     self.url = c[@"url"];
                 }
                 self.message = nil;
                 [self closeForm];
             } else
-                self.message = !strcmp(ack, "locked") ? @"本局已请求，重启后可换地址"
-                                                      : @"无效配置，请检查 HTTPS 地址和 Key";
+                self.message = !strcmp(ack, "keychain") ? @"钥匙串未授权，请检查或取消保存"
+                               : !strcmp(ack, "locked") ? @"本局已请求，重启后可换地址"
+                                                        : @"无效配置，请检查 HTTPS 地址和 Key";
             self.needsDisplay = YES;
         }
     }
@@ -552,6 +583,7 @@ static void ensureHUD() {
     hudView.config = config[@"settings"];
     hudView.url = config[@"url"];
     hudView.hasKey = [config[@"hasKey"] boolValue];
+    hudView.stored = [config[@"stored"] boolValue];
     hudView.toolTip = @"拖动左侧移动 · 齿轮设置 · 横线折叠。金额以美元估算，* 表示用量不完整。";
     hudWindow.contentView = hudView;
     [hudView refresh];
