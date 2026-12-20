@@ -67,6 +67,8 @@ class Driver:
         self.location_goal = False
         self.goal_key = "default"
         self.task_title = ""
+        self.task_committed = False
+        self.proposed_task = None
         if getattr(args, "panel", False):
             self.original = panel.initial(args)
         self.book = Notebook()
@@ -253,10 +255,16 @@ class Driver:
             if len(compact(data).encode()) > MAX_DATA:
                 data.pop("wikiPlan")
         plans = (
-            routes.ranked(state, self.targets(state), self.task_title)[0]
+            routes.ranked(
+                state, self.targets(state), self.task_title if self.task_committed else ""
+            )[0]
             if menu.get("speaker") == "任务规划"
             else None
         )
+        if plans is not None:
+            plans = routes.focused_plans(
+                state, plans, self.task_title if self.task_committed else ""
+            )
 
         articles = reference.available(plans) if plans else {}
         if articles:
@@ -266,10 +274,7 @@ class Driver:
             if plans is None:
                 return raw
             choice, task = routes.unpack(raw, len(data["choices"]), plans)
-            if task:
-                self.task_title = task
-            elif self.task_title not in {p["title"] for p in plans}:
-                self.task_title = ""
+            self.proposed_task = task or None
             return choice
 
         cache_key = fingerprint(
@@ -358,6 +363,7 @@ class Driver:
         self.wiki_plan = plan
         self.wiki_plan_epoch = state.get("loadEpoch")
         self.task_title = plan["task"]
+        self.task_committed = True
         self.wiki_plan_text = (
             plan["step"] + "\n任务：" + plan["task"] + "\n依据：" + plan["reason"]
         )
@@ -669,14 +675,16 @@ class Driver:
         if not candidates:
             return False
         area = state.get("area", "")
-        plans, _ = routes.ranked(state, candidates, self.task_title)
-        self.travel_goal = "倒推任务，核对前置条件"
-        menu = routes.menu(state, candidates, self.task_title)
+        current = self.task_title if self.task_committed else ""
+        plans, _ = routes.ranked(state, candidates, current)
+        self.travel_goal = "核对当前任务的下一步" if current else "倒推任务，核对前置条件"
+        menu = routes.menu(state, candidates, current)
         panel.update(self, "规划中", action=f"{len(plans)} 个任务 · {len(candidates)} 条可达路线")
         time.sleep(1.25)
         if state != self.read():
             self.travel_goal = ""
             return True
+        self.proposed_task = None
         # The dream's lone figure is the scene's immediate interaction. Real-world
         # journal tasks do not describe how to leave this self-contained sequence.
         if (
@@ -695,10 +703,18 @@ class Driver:
                 return True
             self.log("replan", mode="explore")
             self.travel_goal = "寻找可行的前置步骤"
-            panel.update(self, "改道中", action="原计划不通，检查其他任务")
+            panel.update(
+                self,
+                "改道中",
+                action="检查当前任务的其他线索" if current else "原计划不通，检查其他任务",
+            )
             alternative = dict(
                 menu,
-                line="上次没有合适目标。先补能确认的前置条件，再考虑其他任务、未调查的人物或可达出口。无安全路线仍选0。"
+                line=(
+                    "上次没有合适目标。继续寻找长期任务的前置条件、未调查的人物或可达出口。无安全路线仍选0。"
+                    if current
+                    else "上次没有合适目标。先补能确认的前置条件，再考虑其他任务、未调查的人物或可达出口。无安全路线仍选0。"
+                )
                 + menu["line"],
             )
             target = choose(alternative, lambda data: self.ask(state, data))
@@ -738,6 +754,7 @@ class Driver:
         last_distance = None
         running = False
         moved = False
+        task_applied = False
         while time.monotonic() < deadline:
             time.sleep(0.25)
             after = self.read()
@@ -761,6 +778,11 @@ class Driver:
                 if now - started > 6:
                     return False
                 continue
+            if not task_applied:
+                task_applied = True
+                if not self.task_committed and self.proposed_task in state.get("tasks", []):
+                    self.task_title = self.proposed_task
+                    self.task_committed = True
             if after.get("position") and after["position"] != last_pos:
                 last_pos = after["position"]
                 deadline = max(deadline, now + 45)
@@ -910,6 +932,8 @@ class Driver:
         self.opening = False
         self.location_goal = False
         self.task_title = ""
+        self.task_committed = False
+        self.proposed_task = None
         self.visits.clear()
         self.hold = None
         self.retry_counts.clear()

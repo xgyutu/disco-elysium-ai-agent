@@ -162,6 +162,8 @@ def target_name(label):
 
 def objective(driver):
     """Present the task being pursued, without asking a model to explain itself."""
+    if getattr(driver, "task_committed", False) and driver.task_title:
+        return "推进任务 · " + driver.task_title
     if getattr(driver, "travel_goal", ""):
         return driver.travel_goal
     if driver.activity.subject and driver.task_title:
@@ -196,7 +198,11 @@ def observe_task(driver, state):
         elif state.get("status") == "idle" and state.get("canInvestigate"):
             driver.opening = False
         if "tasks" in state:
-            titles = [text(v, 50) for v in state["tasks"] if isinstance(v, str) and v.strip()]
+            titles = [v for v in state["tasks"] if isinstance(v, str) and v.strip()]
+            if getattr(driver, "task_committed", False) and driver.task_title not in titles:
+                driver.task_committed = False
+                driver.task_title = ""
+                driver.proposed_task = None
             if driver.task_title not in titles and not driver.activity.subject:
                 driver.task_title = titles[0] if titles else ""
         driver.location_goal = bool(

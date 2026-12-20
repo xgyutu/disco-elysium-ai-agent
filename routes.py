@@ -47,6 +47,22 @@ def journal(state):
     return [details.get(name, {"title": name}) for name in tasks]
 
 
+def too_early(state, task):
+    start = re.search(r"(\d{1,2}):([0-5]\d)点?(?:以后|之后)", " ".join(task.get("steps", [])))
+    return bool(
+        start
+        and "hour" in state
+        and (state["hour"], state.get("minute", 0)) < (int(start[1]), int(start[2]))
+    )
+
+
+def focused_plans(state, plans, current):
+    selected = next((task for task in plans if task["title"] == current), None)
+    if selected and not too_early(state, selected):
+        return [selected]
+    return plans[:6]
+
+
 def ranked(state, targets, current=""):
     # A reachable match outweighs urgency alone. Deadlines break ties between actionable tasks.
     evidence = [terms(" ".join((o["text"], o.get("to", ""), label(o)))) for o in targets]
@@ -56,12 +72,7 @@ def ranked(state, targets, current=""):
         steps = task.get("steps", [])
         step_text = " ".join(steps)
         focus = terms(title + " " + step_text)
-        start = re.search(r"(\d{1,2}):([0-5]\d)点?(?:以后|之后)", step_text)
-        too_early = bool(
-            start
-            and "hour" in state
-            and (state["hour"], state.get("minute", 0)) < (int(start[1]), int(start[2]))
-        )
+        blocked = too_early(state, task)
         hints = terms(task.get("description", ""))
         scores = [min(6, len(focus & keys) * 3 + len(hints & keys)) for keys in evidence]
         for index, target in enumerate(targets):
@@ -76,16 +87,16 @@ def ranked(state, targets, current=""):
                     r"(?<!\d)" + label(target), step_text
                 ):
                     scores[index] = 19
-            if too_early:
+            if blocked:
                 scores[index] = 0
         match = max(scores, default=0)
         priority = (
+            bool(current) and title == current,
             match >= 16,
             bool(match),
             bool(task.get("timed")),
             match,
             bool(steps),
-            title == current,
         )
         plans.append((priority, task, scores))
     plans.sort(key=lambda row: row[0], reverse=True)
@@ -110,6 +121,7 @@ def ranked(state, targets, current=""):
 
 def menu(state, targets, current):
     plans, ordered = ranked(state, targets, current)
+    plans = focused_plans(state, plans, current)
     # Keep room for people and exits when a map has many props.
     picks = ordered[:8]
     for plan in plans[:6]:
@@ -121,8 +133,15 @@ def menu(state, targets, current):
             if len(picks) < 16:
                 picks.append(item)
     lines = [
-        "从可达目标中选最能推进当前任务的一项。优先限时、已具备条件的子任务，结合物品与已知线索判断。无关时另选可做任务。过门后重新规划，避免折返。无安全进展选0。"
+        "从可达目标中选最能推进当前任务的一项。结合物品与已知线索，先完成可执行的前置条件。换区后更新下一步并避免折返。无安全进展选0。"
     ]
+    if current:
+        lines.append(
+            "长期任务是「" + text(current, 60) + "」。保持这个任务，寻找下一步或前置条件。"
+        )
+        task = next((t for t in plans if t["title"] == current), None)
+        if task and too_early(state, task):
+            lines.append("当前任务的明确时间条件尚未满足，可以暂时选择其他可执行任务。")
     for number, task in enumerate(plans[:6], 1):
         parts = [("限时 " if task.get("timed") else "") + text(task["title"], 32)]
         if task.get("steps"):

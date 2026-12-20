@@ -87,7 +87,8 @@ class Navigation(unittest.TestCase):
         )
         with patch("driver.request", side_effect=answer), patch.object(self.d, "log"):
             self.d.ask(self.state, payload)
-        self.assertEqual(self.d.task_title, "询问卡拉洁")
+        self.assertEqual(self.d.proposed_task, "询问卡拉洁")
+        self.assertEqual(self.d.task_title, "")
         self.assertEqual(self.d.meter.calls, 1)
 
     def test_free_exploration_keeps_active_long_term_task(self):
