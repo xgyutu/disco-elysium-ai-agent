@@ -6,6 +6,8 @@ from collections import Counter
 from pathlib import Path
 
 import panel
+import planner
+import reference
 import routes
 from context import DecisionCache, Notebook, check_context, fingerprint, text
 from decisions import choose, parse_choice, request
@@ -72,10 +74,55 @@ class Driver:
         self.stats = Counter()
         self.used = set()
         self.explored = set()
+        self.visited_steps = set()
         self.failed_routes = set()
         self.traversed = set()
         self.travel_goal = ""
         self.visits = Counter()
+        self.hold = None
+        self.level_attempt = None
+
+    def situation(self, state):
+        # Do not spend more on the same handoff just because a path estimate fluctuated.
+        return fingerprint(
+            [
+                state.get(k)
+                for k in (
+                    "epoch",
+                    "loadEpoch",
+                    "area",
+                    "position",
+                    "conversation",
+                    "node",
+                    "options",
+                    "journal",
+                    "paths",
+                    "gainedItems",
+                    "hour",
+                    "minute",
+                )
+            ]
+            + [
+                [
+                    (o["id"], o.get("goals"), o.get("requires"), o.get("prepares"))
+                    for o in state.get("nearby", [])
+                ]
+            ]
+        )
+
+    def wait_for_change(self, state, reason):
+        self.destination = self.travel_goal = ""
+        self.hold = (self.situation(state), reason)
+        self.log("waiting", reason=reason)
+        panel.update(self, reason, False)
+        return True
+
+    def waiting_phase(self, state, phase):
+        if self.hold and phase in ("调查中", "选答中", "等点击"):
+            if self.hold[0] == self.situation(state):
+                return self.hold[1]
+            self.hold = None
+        return phase
 
     def read(self):
         s = json.loads((self.folder / "state").read_text())
@@ -100,6 +147,10 @@ class Driver:
             else None
         )
 
+        articles = reference.available(plans) if plans else {}
+        if articles:
+            data["wikiAvailable"] = list(articles)
+
         def validate(raw):
             if plans is None:
                 return raw
@@ -120,24 +171,43 @@ class Driver:
             self.stats["local_hits"] += 1
             self.log("local_hit")
             return validate(hit)
-        self.meter.begin()
-        kind = "调查目标" if state.get("status") == "idle" else "回答"
-        panel.update(
-            self, "思考中", action=f"智谱正在比较 {len(data['choices'])} 个{kind}", timer=True
-        )
-        self.stats["requests"] += 1
 
-        def usage(tokens):
-            row = self.meter.record(tokens)
-            self.log("usage", **row)
-            panel.update(self, "核对中", action="正在校验智谱的选择")
-            self.meter.write(self.stats)
+        def query():
+            self.meter.begin()
+            kind = "调查目标" if state.get("status") == "idle" else "回答"
+            panel.update(
+                self, "思考中", action=f"智谱正在比较 {len(data['choices'])} 个{kind}", timer=True
+            )
+            self.stats["requests"] += 1
 
-        try:
-            result = request(self.args, self.key, data, usage)
-        finally:
-            if len(self.meter.rows) < self.meter.calls:
-                usage({})
+            def usage(tokens):
+                row = self.meter.record(tokens)
+                self.log("usage", **row)
+                panel.update(self, "核对中", action="正在校验智谱的选择")
+                self.meter.write(self.stats)
+
+            try:
+                return request(self.args, self.key, data, usage)
+            finally:
+                if len(self.meter.rows) < self.meter.calls:
+                    usage({})
+
+        result = query()
+        if articles:
+            reply = json.loads(result)
+            if isinstance(reply, dict) and set(reply) == {"wiki"}:
+                if state != self.read():
+                    return '{"choice":0}'
+                panel.update(self, "查资料", action="核对离线攻略与当前任务")
+                lookup = reference.lookup(reply["wiki"], articles)
+                self.log("wiki", page=articles[reply["wiki"]][0])
+                data.pop("wikiAvailable")
+                data["wiki"] = lookup
+                from context import MAX_DATA, compact
+
+                if len(compact(data).encode()) > MAX_DATA:
+                    data.pop("wiki")
+                result = query()
         checked = validate(result)
         if parse_choice(checked, len(data["choices"])):
             self.cache.put(cache_key, result)
@@ -262,7 +332,7 @@ class Driver:
         self.visits[key] += 1
         if self.visits[key] > 2:
             self.log("loop", node=origin)
-            return False
+            return self.wait_for_change(state, "等跳出")
         single = (
             len(options) == 1
             and not options[0]["continue"]
@@ -275,7 +345,7 @@ class Driver:
             button = choose(state, lambda menu: self.ask(state, menu))
         if button is None:
             self.log("manual", node=origin)
-            return False
+            return self.wait_for_change(state, "等选择")
         index = next(i for i, o in enumerate(options) if o["id"] == button)
         selected = options[index]
         mode = "continue" if selected["continue"] else "single" if single else "model"
@@ -308,7 +378,7 @@ class Driver:
                     self.folder, state, button
                 ):
                     self.log("rejected", node=origin)
-                    return False
+                    return True
             if not ack:
                 continue
             if (
@@ -361,12 +431,23 @@ class Driver:
         self.log("unconfirmed", node=origin, acknowledged=ack)
         return False
 
+    def step_identity(self, state, o):
+        return (
+            state.get("area"),
+            o["text"],
+            fingerprint([o.get("guide"), state.get("tasks"), state.get("gainedItems")]),
+        )
+
     def targets(self, state):
         area = state.get("area", "")
         available = []
         back = []
-        for o in state.get("nearby", []):
-            if (area, o["id"]) in self.failed_routes or o["id"] in self.explored:
+        for o in planner.annotate(state, state.get("nearby", [])):
+            actionable = any(info[0] >= 18 for info in o.get("guide", {}).values())
+            revisit = actionable and self.step_identity(state, o) not in self.visited_steps
+            if (area, o["id"]) in self.failed_routes or (
+                o["id"] in self.explored and not revisit
+            ):
                 continue
             if o.get("kind") == "exit":
                 dest = o.get("to", "")
@@ -375,7 +456,7 @@ class Driver:
                 if (dest, area) in self.traversed:
                     back.append(o)
                     continue
-            elif (area, o["text"]) in self.book.targets:
+            elif (area, o["text"]) in self.book.targets and not revisit:
                 continue
             available.append(o)
         return available or back
@@ -388,7 +469,7 @@ class Driver:
             return False
         area = state.get("area", "")
         plans, _ = routes.ranked(state, candidates, self.task_title)
-        self.travel_goal = "按任务紧迫性和可达性选路线"
+        self.travel_goal = "倒推任务，核对前置条件"
         menu = routes.menu(state, candidates, self.task_title)
         panel.update(self, "规划中", action=f"{len(plans)} 个任务 · {len(candidates)} 条可达路线")
         time.sleep(1.25)
@@ -397,8 +478,20 @@ class Driver:
             return True
         target = choose(menu, lambda data: self.ask(state, data))
         if target is None:
-            self.log("manual", mode="explore")
-            return False
+            if state != self.read():
+                self.travel_goal = ""
+                return True
+            self.log("replan", mode="explore")
+            self.travel_goal = "寻找可行的前置步骤"
+            panel.update(self, "改道中", action="原计划不通，检查其他任务")
+            alternative = dict(
+                menu,
+                line="上次没有合适目标。先补能确认的前置条件，再考虑其他任务、未调查的人物或可达出口。无安全路线仍选0。"
+                + menu["line"],
+            )
+            target = choose(alternative, lambda data: self.ask(state, data))
+            if target is None:
+                return self.wait_for_change(state, "等线索")
         item = next(o for o in candidates if o["id"] == target)
         if not submit(self.folder, state, target):
             self.travel_goal = ""
@@ -409,6 +502,9 @@ class Driver:
         self.stats["submitted"] += 1
         self.destination = label
         self.travel_goal = self.task_title or routes.KINDS[kind] + label
+        guide = item.get("guide", {}).get(self.task_title)
+        if guide and guide[2].startswith("先补"):
+            self.travel_goal = "先补前置 · " + self.task_title
         panel.update(
             self, "寻路中", action=f"前往{label} · 约{item['distance'] / 10:.0f}米", timer=True
         )
@@ -423,6 +519,7 @@ class Driver:
         deadline = started + max(60, min(900, 45 + item["distance"] / 4))
         last_pos = state.get("position")
         last_distance = None
+        running = False
         moved = False
         while time.monotonic() < deadline:
             time.sleep(0.25)
@@ -452,8 +549,14 @@ class Driver:
                 deadline = max(deadline, now + 45)
                 last_move = now
                 remaining = after.get("remaining")
-                if not moved or (remaining is not None and remaining != last_distance):
-                    hint = f"余约{remaining}米 · {label}" if remaining else f"走向{label}"
+                if (
+                    not moved
+                    or running != bool(after.get("sprinting"))
+                    or (remaining is not None and remaining != last_distance)
+                ):
+                    running = bool(after.get("sprinting"))
+                    verb = "跑向" if running else "走向"
+                    hint = verb + label + (f" · 余约{remaining}米" if remaining else "")
                     panel.update(self, "移动中", action=hint, timer=True)
                     last_distance = remaining
                 moved = True
@@ -468,6 +571,7 @@ class Driver:
             opened = kind == "door" and target in after.get("openDoors", [])
             if node(after) or arrived or opened:
                 self.explored.add(target)
+                self.visited_steps.add(self.step_identity(state, item))
                 self.stats["explore"] += 1
                 if arrived:
                     self.traversed.add((area, after["area"]))
@@ -512,7 +616,70 @@ class Driver:
         self.log("unconfirmed", mode="explore", moved=moved)
         return False
 
+    def train(self, state):
+        if not getattr(self.args, "leveling", False) or not panel.can_investigate(state):
+            return False
+        if not state.get("skillPoints") or state.get("autoSheet"):
+            return False
+        marker = (state.get("loadEpoch"), state.get("skillPoints"), state.get("epoch"))
+        if self.level_attempt == marker:
+            return False
+        if state != self.read() or (self.folder / "action").exists():
+            return True
+        self.level_attempt = marker
+        panel.update(self, "查技能", action="核对技能上限与白检定", timer=True)
+        publish(self.folder, dict(token=state["token"], sheet="open"))
+        until = time.monotonic() + 8
+        while time.monotonic() < until:
+            time.sleep(0.2)
+            sheet = self.read()
+            if (
+                not sheet.get("enabled")
+                or not sheet.get("active")
+                or sheet.get("epoch") != state.get("epoch")
+            ):
+                return True
+            if sheet.get("autoSheet"):
+                time.sleep(1)
+                state = self.read()
+                if not state.get("autoSheet"):
+                    return True
+                break
+        if not state.get("autoSheet"):
+            return True
+        skill = planner.upgrade(state)
+        if not skill:
+            publish(self.folder, dict(token=state["token"], sheet="close"))
+            return True
+        name = state.get("skillNames", {}).get(skill, planner.SKILLS.get(skill, skill))
+        panel.update(self, "加点中", action="提升" + name, timer=True)
+        time.sleep(1)
+        if state != self.read() or (self.folder / "action").exists():
+            return True
+        self.level_attempt = marker
+        self.stats["submitted"] += 1
+        publish(self.folder, dict(token=state["token"], skill=skill))
+        ack = self.folder / "level-ack"
+        until = time.monotonic() + 6
+        while time.monotonic() < until:
+            time.sleep(0.2)
+            if ack.exists():
+                receipt = json.loads(ack.read_bytes())
+                if receipt.get("token") == state["token"] and receipt.get("skill") == skill:
+                    if not receipt.get("ok"):
+                        break
+                    self.stats["confirmed"] += 1
+                    self.stats["upgrades"] += 1
+                    self.log("skill_upgraded", skill=skill)
+                    self.activity.event("travel", state, "已提升" + name + " 1 级")
+                    panel.update(self, "已加点", action=name + " +1")
+                    self.meter.write(self.stats)
+                    return True
+        self.log("upgrade_unconfirmed", skill=skill)
+        return True
+
     def reset_memory(self):
+        self.level_attempt = None
         self.book = Notebook()
         self.cache = DecisionCache()
         self.used.clear()
@@ -522,7 +689,9 @@ class Driver:
         self.location_goal = False
         self.task_title = ""
         self.visits.clear()
+        self.hold = None
         self.explored.clear()
+        self.visited_steps.clear()
         self.traversed.clear()
         self.failed_routes.clear()
         self.travel_goal = ""

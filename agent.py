@@ -209,10 +209,11 @@ def panel_loop(driver, game, sock):
         epoch = state.get("epoch", 0)
         phase = panel.phase_for(
             state,
-            args.explore - len(driver.explored),
-            explored=len(driver.explored) if args.explore else 0,
+            args.explore - driver.stats["explore"],
+            explored=driver.stats["explore"] if args.explore else 0,
             has_target=bool(driver.targets(state)),
         )
+        phase = driver.waiting_phase(state, phase)
         if not state.get("enabled") and blocked is not None and epoch == blocked + 1:
             continue
         if blocked != epoch and (
@@ -253,25 +254,27 @@ def panel_loop(driver, game, sock):
             suspend("操作上限")
             continue
         try:
+            if driver.train(state):
+                continue
             if phase == "等点击":
                 if not driver.advance(state):
-                    suspend("请手动")
+                    driver.wait_for_change(state, "等点击确认")
             elif phase == "选答中" and playable(state) and state["token"] not in driver.used:
                 if not driver.step(state):
-                    suspend("需接管")
+                    driver.wait_for_change(state, "等对白变化")
             elif phase == "调查中":
                 if not driver.explore(state):
-                    suspend("需接管")
+                    driver.wait_for_change(state, "等路线变化")
         except disco_vault.KeychainError:
             suspend("钥匙串")
         except urllib.error.HTTPError as err:
             suspend(f"接口 {err.code}")
         except ReplyTruncated:
-            suspend("回复截断")
+            driver.wait_for_change(state, "回复截断")
         except (ValueError, KeyError, TypeError, IndexError):
-            suspend("回复异常")
+            driver.wait_for_change(state, "回复异常")
         except (TimeoutError, urllib.error.URLError):
-            suspend("连接失败")
+            driver.wait_for_change(state, "连接失败")
         except RuntimeError as err:
             if "上限" in str(err) or "停止线" in str(err):
                 suspend("已达上限")
@@ -308,6 +311,8 @@ def run(args, key, folder):
             driver.preferences = args.steam_bridge.parent.parent / "preferences.json"
             try:
                 config = json.loads(driver.preferences.read_bytes())
+                if isinstance(config, dict):
+                    config.setdefault("leveling", False)
                 if panel.valid(config, driver.original):
                     panel.apply(driver, config)
                     driver.original = config

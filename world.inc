@@ -125,7 +125,9 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
     state[@"position"] = @[ @(lround(here.x * 10)), @(lround(here.y * 10)), @(lround(here.z * 10)) ];
     if (moving) {
         try {
-            P walker = call(call(actor, "get_characterNavigator"), "get_GetNavAgent");
+            P navigator = call(actor, "get_characterNavigator");
+            state[@"sprinting"] = @(value<bool>(call(navigator, "get_isRunning"), "Boolean"));
+            P walker = call(navigator, "get_GetNavAgent");
             float remaining = value<float>(call(walker, "get_remainingDistance"), "Single");
             if (isfinite(remaining) && remaining >= 0 && remaining < 10000)
                 state[@"remaining"] = @(lround(remaining));
@@ -252,12 +254,17 @@ static void interact(P obj) {
     if (!class_is_valuetype(event) || strcmp(class_get_name(event), "ClickEventData") ||
         class_get_declaring_type(event) != klass("FortressOccident", "Interactable"))
         throw "interaction signature";
-    // Default value of the struct (isDoubleClick=false).
-    alignas(16) unsigned char singleClick[16] = {};
+    // Request native double-click navigation only for the known single-Boolean layout.
+    alignas(16) unsigned char clickData[16] = {};
     uint32_t alignment = 0;
     int bytes = class_value_size(event, &alignment);
     if (bytes <= 0 || bytes > 16 || alignment > 16)
         throw "interaction size";
-    if (!value<bool>(invoke(obj, method, singleClick), "Boolean"))
+    API(class_get_field_from_name, P, P, S);
+    API(field_get_type, P, P);
+    P flag = class_get_field_from_name(event, "isDoubleClick");
+    if (bytes == 1 && flag && class_from_type(field_get_type(flag)) == klass("System", "Boolean"))
+        clickData[0] = 1;
+    if (!value<bool>(invoke(obj, method, clickData), "Boolean"))
         throw "interaction rejected";
 }

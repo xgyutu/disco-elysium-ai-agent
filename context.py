@@ -6,6 +6,7 @@ import re
 import time
 from collections import OrderedDict
 
+import planner
 from memory import Evidence, Store, terms
 
 TAG = re.compile(r"</?(?:color|b|i|u|size|sprite|font|style|link|alpha|br)\b[^>]{0,100}>", re.I)
@@ -144,9 +145,17 @@ class Notebook(Evidence):
             world["rolls"] = rolls
             if preferred:
                 world["highChance"] = preferred
+        options = planner.annotate(state, state.get("options", []))
+        suggestions = {
+            str(i): [[text(t, 30), info[2]] for t, info in list(o["guide"].items())[:2]]
+            for i, o in enumerate(options, 1)
+            if o.get("guide")
+        }
+        if suggestions:
+            world["routes"] = suggestions
         progress = {
             str(i): [text(t, 36) for t in option["goals"][:2] if t in state.get("tasks", ())]
-            for i, option in enumerate(state.get("options", []), 1)
+            for i, option in enumerate(options, 1)
             if option.get("goals") and not option.get("continue")
         }
         if progress and menu["speaker"] != "任务规划":

@@ -188,29 +188,166 @@ static void flagWrites(P entry, NSMutableSet *writes) {
                 [writes addObject:[source substringWithRange:[m rangeAtIndex:i]]];
     }
 }
-static NSSet *responseWrites(P item) {
+static NSSet *responseWrites(P item, NSMutableDictionary *option) {
     NSMutableSet *writes = [NSMutableSet set];
     try {
-        flagWrites(field(call(item, "get_response"), "destinationEntry"), writes);
+        P dest = field(call(item, "get_response"), "destinationEntry");
+        flagWrites(dest, writes);
+        option[@"branch"] = @[
+            @(value<int>(field(dest, "conversationID"), "Int32")),
+            @(value<int>(field(dest, "id"), "Int32"))
+        ];
     } catch (S) {
     }
     return writes;
 }
-static NSSet *conversationWrites(P entity) {
+// Only recognized predicates are queried. Never execute a condition string.
+static NSArray *predicate(NSString *source) {
+    NSString *s =
+        [source stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!s.length)
+        return @[];
+    if ([s hasSuffix:@"--[[ Variable[ ]]"])
+        s = [[s substringToIndex:s.length - @"--[[ Variable[ ]]".length]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([s isEqual:@"IsKimHere()"])
+        return @[ @"kim", @"", @YES ];
+    static NSRegularExpression *pattern = [NSRegularExpression
+        regularExpressionWithPattern:
+            @"^\\(?(?:Variable\\[[\"']([a-zA-Z0-9_.-]{1,160})[\"']\\]|IsTaskActive\\([\"']([a-zA-Z0-9_.-"
+            @"]{1,160})[\"']\\))\\)?(?:\\s*==\\s*(true|false))?$"
+                             options:0
+                               error:nil];
+    NSTextCheckingResult *m = [pattern firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+    if (!m)
+        return @[ @"unknown" ];
+    bool task = [m rangeAtIndex:1].location == NSNotFound;
+    return @[
+        task ? @"task" : @"var", [s substringWithRange:[m rangeAtIndex:task ? 2 : 1]],
+        @(![s hasSuffix:@"false"])
+    ];
+}
+static NSArray *evaluateGuard(NSArray *g, NSMutableDictionary *memo) {
+    if (!g.count)
+        return @[];
+    if (g.count != 3)
+        return @[ @"unknown" ];
+    if (memo[g])
+        return memo[g];
+    if (memo.count >= 128)
+        return @[ @"unknown" ];
+    NSArray *result = @[ @"unknown" ];
+    try {
+        API(string_new, P, S);
+        bool ok = false;
+        if ([g[0] isEqual:@"kim"])
+            ok = value<bool>(call(nullptr, "IsKimHere", klass("Sunshine.Dialogue", "KimLuaFunctions")),
+                             "Boolean");
+        else {
+            bool task = [g[0] isEqual:@"task"];
+            P k = task ? klass("Sunshine.Dialogue", "TaskLuaFunctions") : klass("", "LuaHelper");
+            P key = require(string_new([g[1] UTF8String]), "key");
+            auto read = [&](S method) {
+                return value<bool>(
+                    invoke(nullptr, methodWithArg(k, method, klass("System", "String")), key),
+                    "Boolean");
+            };
+            if (!task && !read("DoesVariableExist"))
+                throw "missing";
+            ok = read(task ? "IsTaskActive" : "GetVariable");
+        }
+        result = @[ g[0], @(ok == [g[2] boolValue]), [g[2] boolValue] ? g[1] : @"" ];
+    } catch (S) {
+    }
+    memo[g] = result;
+    return result;
+}
+static NSDictionary *graphFor(P c) {
     static NSMutableDictionary *cache = [NSMutableDictionary dictionary];
-    P c = call(entity, "get_ConversationObject");
     if (!c || cls(c) != klass("PixelCrushers.DialogueSystem", "Conversation"))
         return nil;
-    NSNumber *key = @(value<int>(field(c, "id"), "Int32"));
-    if (cache[key])
-        return cache[key];
-    if (cache.count >= 256)
+    int idc = value<int>(field(c, "id"), "Int32");
+    if (cache[@(idc)])
+        return cache[@(idc)];
+    if (cache.count >= 48)
         [cache removeAllObjects];
-    NSMutableSet *flags = [NSMutableSet set];
-    for (P entry : listEntries(field(c, "dialogueEntries"), 2048))
+    NSMutableDictionary *parents = [NSMutableDictionary dictionary],
+                        *conditions = [NSMutableDictionary dictionary],
+                        *sources = [NSMutableDictionary dictionary];
+    for (P entry : listEntries(field(c, "dialogueEntries"), 2048)) {
+        NSNumber *n = @(value<int>(field(entry, "id"), "Int32"));
+        NSMutableSet *flags = [NSMutableSet set];
         flagWrites(entry, flags);
-    cache[key] = flags;
-    return flags;
+        for (NSString *f in flags) {
+            if (!sources[f])
+                sources[f] = [NSMutableArray array];
+            [sources[f] addObject:n];
+        }
+        conditions[n] = predicate(str(field(entry, "conditionsString")));
+        for (P edge : listEntries(field(entry, "outgoingLinks"), 64)) {
+            if (value<int>(field(edge, "destinationConversationID"), "Int32") != idc)
+                continue;
+            NSNumber *dest = @(value<int>(field(edge, "destinationDialogueID"), "Int32"));
+            if (!parents[dest])
+                parents[dest] = [NSMutableArray array];
+            [parents[dest] addObject:n];
+        }
+    }
+    NSDictionary *graph =
+        @{@"id" : @(idc),
+          @"sources" : sources,
+          @"parents" : parents,
+          @"conditions" : conditions};
+    cache[@(idc)] = graph;
+    return graph;
+}
+// Grow the reverse graph from journal completions and recursively from missing flags.
+// Only reachable conversations participate. A visited node is read once per snapshot.
+static void traceGoals(NSMutableDictionary *state, NSDictionary *graphs, NSDictionary *links,
+                       NSMutableDictionary *memo) {
+    NSMutableDictionary *ends = [NSMutableDictionary dictionary],
+                        *seen = [NSMutableDictionary dictionary],
+                        *paths = [NSMutableDictionary dictionary];
+    NSMutableArray *queue = [NSMutableArray array];
+    NSArray *ids = [graphs.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    NSMutableSet *requested = [NSMutableSet set];
+    auto enqueue = [&](NSString *key, NSString *title) {
+        if ([requested containsObject:key])
+            return;
+        [requested addObject:key];
+        for (NSString *cid in ids)
+            for (NSNumber *n in graphs[cid][@"sources"][key]) {
+                NSArray *pair = @[ cid, n ];
+                if (!ends[pair])
+                    ends[pair] = [NSMutableArray array];
+                [ends[pair] addObject:title];
+                [queue addObject:pair];
+            }
+    };
+    for (NSString *key in [links.allKeys sortedArrayUsingSelector:@selector(compare:)])
+        enqueue(key, links[key]);
+    for (NSUInteger i = 0; i < queue.count && seen.count < 4096; i++) {
+        NSArray *pair = queue[i];
+        NSString *cid = pair[0];
+        NSNumber *n = pair[1];
+        NSDictionary *graph = graphs[cid];
+        if (seen[pair] || !graph[@"conditions"][n])
+            continue;
+        NSArray *parents = graph[@"parents"][n] ?: @[];
+        NSArray *g = evaluateGuard(graph[@"conditions"][n], memo);
+        if (!ends[pair])
+            ends[pair] = [NSMutableArray array];
+        if (!paths[cid])
+            paths[cid] = [NSMutableArray array];
+        [paths[cid] addObject:@[ n, parents, g, ends[pair] ]];
+        seen[pair] = @YES;
+        if (g.count == 3 && ![g[1] boolValue] && [g[2] length])
+            enqueue(g[2], [@"@" stringByAppendingString:g[2]]);
+        for (NSNumber *parent in parents)
+            [queue addObject:@[ cid, parent ]];
+    }
+    if (paths.count)
+        state[@"paths"] = paths;
 }
 static void recordGoal(P item, NSString *title, NSMutableDictionary *links) {
     try {
@@ -221,28 +358,52 @@ static void recordGoal(P item, NSString *title, NSMutableDictionary *links) {
     }
 }
 static void connectGoals(NSMutableDictionary *state, std::map<int, P> &entities, NSDictionary *links) {
+    NSMutableDictionary *memo = [NSMutableDictionary dictionary],
+                        *graphs = [NSMutableDictionary dictionary];
     for (NSString *key in @[ @"nearby", @"options" ]) {
         for (NSMutableDictionary *o in state[key]) {
             NSSet *flags = o[@"_flags"];
             [o removeObjectForKey:@"_flags"];
+            if (!links.count)
+                continue;
             try {
+                P c = nullptr;
                 auto it = entities.find([o[@"id"] intValue]);
                 if (it != entities.end() &&
                     ([o[@"kind"] isEqual:@"person"] || [o[@"kind"] isEqual:@"object"])) {
-                    flags = conversationWrites(it->second);
+                    c = call(it->second, "get_ConversationObject");
+                } else if (o[@"branch"]) {
+                    int idc = [o[@"branch"][0] intValue];
+                    P db = call(nullptr, "get_masterDatabase",
+                                klass("PixelCrushers.DialogueSystem", "DialogueManager"));
+                    if (db)
+                        c = invoke(db,
+                                   methodWithArg(cls(db), "GetConversation", klass("System", "Int32")),
+                                   &idc);
                 }
-                NSMutableSet *matches = [NSMutableSet set];
-                for (NSString *flag in flags)
-                    if (links[flag])
-                        [matches addObject:links[flag]];
-                if (matches.count)
-                    o[@"goals"] = [matches.allObjects sortedArrayUsingSelector:@selector(compare:)];
+                NSDictionary *graph = graphFor(c);
+                if (graph) {
+                    graphs [[graph [@"id"] stringValue]] = graph;
+                    if (!o[@"branch"]) {
+                        o[@"branch"] = @[ graph[@"id"] ];
+                        flags = [NSSet setWithArray:[graph[@"sources"] allKeys]];
+                    }
+                }
             } catch (S) {
             }
+            if (!flags.count)
+                continue;
+
+            NSMutableSet *matches = [NSMutableSet set];
+            for (NSString *flag in flags)
+                if (links[flag])
+                    [matches addObject:links[flag]];
+            if (matches.count)
+                o[@"goals"] = [matches.allObjects sortedArrayUsingSelector:@selector(compare:)];
         }
     }
+    traceGoals(state, graphs, links, memo);
 }
-
 static void deepFacts(NSMutableDictionary *state, NSMutableDictionary *links) {
     try {
         P app = singleton("FortressOccident", "ApplicationManager");
@@ -293,6 +454,7 @@ static void deepFacts(NSMutableDictionary *state, NSMutableDictionary *links) {
                     [goals addObject:goal];
                     recordGoal(task, name, links);
                     try {
+                        goal[@"original"] = str(call(task, "get_Name"));
                         goal[@"timed"] = @(value<bool>(call(task, "get_IsTimed"), "Boolean"));
                         goal[@"description"] = str(call(task, "get_LocalizedDescription"));
                         NSMutableArray *steps = [NSMutableArray array];
@@ -322,8 +484,9 @@ static void deepFacts(NSMutableDictionary *state, NSMutableDictionary *links) {
     static NSDictionary *previous = nil;
     static NSString *stamp = nil;
     static double checked = 0;
-    NSString *key = [NSString stringWithFormat:@"%@/%@/%@/%@", state[@"loadEpoch"],
-                                               state[@"conversation"], state[@"node"], state[@"area"]];
+    NSString *key =
+        [NSString stringWithFormat:@"%@/%@/%@/%@/%@", state[@"skillPoints"], state[@"loadEpoch"],
+                                   state[@"conversation"], state[@"node"], state[@"area"]];
     double now = NSProcessInfo.processInfo.systemUptime;
     if (![stamp isEqual:key] || now - checked > 5) {
         previous = nil;

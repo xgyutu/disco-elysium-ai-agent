@@ -1,6 +1,7 @@
 """Rank visible journal steps against reachable game objects. No model inference here."""
 
 import json
+import re
 
 from context import text
 from memory import terms
@@ -20,6 +21,7 @@ NAMES = {
     "Plaza Tiretracks": "广场轮胎印",
     "gardener": "园丁",
     "Mailbox Prefab": "邮箱",
+    "Capeside-apartments-int": "海角公寓楼",
     "Cunos-shack-int": "坤诺的小屋",
     "Pawnshop-int": "当铺",
     "Gaston": "加斯顿",
@@ -32,6 +34,9 @@ KINDS = {"person": "交谈", "exit": "前往", "object": "调查", "door": "开�
 
 
 def label(o):
+    room = re.fullmatch(r"courtyard-door-apartments-(\d+)", o["text"])
+    if room:
+        return room[1] + "号公寓"
     value = o.get("to") or o["text"]
     return NAMES.get(value, text(value, 48))
 
@@ -49,15 +54,30 @@ def ranked(state, targets, current=""):
     for task in journal(state):
         title = task["title"]
         steps = task.get("steps", [])
-        focus = terms(title + " " + " ".join(steps))
+        step_text = " ".join(steps)
+        focus = terms(title + " " + step_text)
+        start = re.search(r"(\d{1,2}):([0-5]\d)点?(?:以后|之后)", step_text)
+        too_early = bool(
+            start
+            and "hour" in state
+            and (state["hour"], state.get("minute", 0)) < (int(start[1]), int(start[2]))
+        )
         hints = terms(task.get("description", ""))
         scores = [min(6, len(focus & keys) * 3 + len(hints & keys)) for keys in evidence]
         for index, target in enumerate(targets):
-            if title in target.get("goals", ()):
+            if title in target.get("guide", {}):
+                scores[index] = target["guide"][title][0]
+            elif title in target.get("goals", ()):
                 scores[index] = 16
             elif target.get("kind") == "exit":
                 # A place named after a person is only an indirect lead.
                 scores[index] = min(2, scores[index])
+                if re.fullmatch(r"\d+号公寓", label(target)) and re.search(
+                    r"(?<!\d)" + label(target), step_text
+                ):
+                    scores[index] = 19
+            if too_early:
+                scores[index] = 0
         match = max(scores, default=0)
         priority = (
             match >= 16,
@@ -116,7 +136,14 @@ def menu(state, targets, current):
         related = [
             str(j) for j, task in enumerate(plans[:6], 1) if task["title"] in o.get("goals", ())
         ]
+        details = [
+            f"任务{j}" + o["guide"][plan["title"]][2]
+            for j, plan in enumerate(plans[:6], 1)
+            if plan["title"] in o.get("guide", {})
+        ]
         hint = "，对话可能推进任务" + "、".join(related) if related else ""
+        if details:
+            hint = "，" + "；".join(details[:2])
         choices.append(
             dict(o, text=f"{i}. {kind}{label(o)}（路径约 {o['distance'] / 10:.1f}{hint}）")
         )

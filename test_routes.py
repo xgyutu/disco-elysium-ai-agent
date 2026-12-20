@@ -5,6 +5,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import panel
+import planner
+import reference
 import routes
 from driver import Driver
 from test_session import options
@@ -156,3 +158,97 @@ class Navigation(unittest.TestCase):
         self.assertNotIn("pct", data["world"]["rolls"]["4"])
         self.assertNotIn("pct", data["world"]["rolls"]["5"])
         self.assertEqual(data["world"]["rolls"]["2"]["type"], "red")
+
+    def test_recursive_planning_and_cycles(self):
+        s = dict(
+            self.state,
+            tasks=["找到证据"],
+            paths={
+                "1": [[0, [], [], []], [1, [0], ["var", False, "key"], ["找到证据"]]],
+                "2": [[0, [], [], []], [1, [0], ["var", False, "pass"], ["@key"]]],
+                "3": [[0, [], [], []], [1, [0], [], ["@pass"]]],
+            },
+        )
+        targets = [dict(self.person, id=i, branch=[i]) for i in (1, 2, 3)]
+        info = planner.annotate(s, targets)
+        self.assertEqual(routes.ranked(s, info)[1][0]["id"], 3)
+        self.assertTrue(info[2]["guide"]["找到证据"][2].startswith("先补前置"))
+        s["paths"]["3"][1][2] = ["var", False, "key"]
+        self.assertFalse(any(o["goals"] for o in planner.annotate(s, targets)))
+        s["paths"]["1"][1][2] = ["var", True, "key"]
+        self.assertEqual(planner.annotate(s, targets)[0]["goals"], ["找到证据"])
+
+    def test_choice_path_does_not_return_through_current_hub(self):
+        s = dict(
+            self.state,
+            tasks=["A"],
+            conversation=9,
+            node=5,
+            paths={"9": [[8, [5], [], ["A"]], [5, [3], [], []], [3, [], [], []]]},
+        )
+        opts = [dict(id=1, branch=[9, 3]), dict(id=2, branch=[9, 8])]
+        result = planner.annotate(s, opts)
+        self.assertNotIn("guide", result[0])
+        self.assertEqual(result[1]["goals"], ["A"])
+
+    def test_unlimited_and_leveling(self):
+        conf = dict(
+            self.d.original,
+            limit="unlimited",
+            requests="unlimited",
+            explore="unlimited",
+            budget="unlimited",
+            leveling=True,
+        )
+        panel.apply(self.d, conf)
+        self.assertTrue(self.d.args.leveling)
+        self.assertEqual(self.d.args.explore, float("inf"))
+        self.assertEqual(self.d.meter.limit, float("inf"))
+        self.assertIsNone(self.d.meter.budget)
+        self.assertEqual(self.d.args.limit, float("inf"))
+        s = dict(
+            skillPoints=1,
+            skills={"logic": 3, "volition": 1},
+            upgrades={"logic": 0, "volition": 0},
+        )
+        self.assertEqual(planner.upgrade(s), "volition")
+        self.assertEqual(planner.upgrade(dict(s, failedWhite=["logic"])), "logic")
+        self.assertIsNone(planner.upgrade(dict(s, skillPoints=0)))
+
+    def test_replan_only_once_until_situation_changes(self):
+        with (
+            patch.object(self.d, "read", return_value=self.state),
+            patch("driver.time.sleep"),
+            patch("driver.choose", return_value=None) as ask,
+            patch.object(self.d, "log"),
+        ):
+            self.assertTrue(self.d.explore(self.state))
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(
+            self.d.waiting_phase(dict(self.state, token="changed"), "调查中"), "等线索"
+        )
+        self.assertEqual(
+            self.d.waiting_phase(dict(self.state, position=[1, 2, 3]), "调查中"), "调查中"
+        )
+
+    def test_offline_tool_is_scoped(self):
+        for invalid in [True, 0, -1, 2, "1", "https://example.org"]:
+            with self.assertRaises(ValueError):
+                reference.lookup(invalid, {1: (1, "item")})
+
+    def test_lookup_once_then_validate_model_choice(self):
+        m = routes.menu(self.state, self.state["nearby"], "")
+        payload = dict(
+            speaker=m["speaker"], line=m["line"], choices=[o["text"] for o in m["options"]]
+        )
+        with (
+            patch("driver.request", side_effect=['{"wiki":1}', '{"task":1,"choice":1}']),
+            patch.object(self.d, "read", return_value=self.state),
+            patch.object(self.d, "log"),
+            patch("reference.available", return_value={1: (234, "task")}),
+            patch("reference.lookup", return_value={"notes": "investigate"}) as lookup,
+        ):
+            self.d.meter.budget = None
+            self.d.ask(self.state, payload)
+        lookup.assert_called_once()
+        self.assertEqual(self.d.meter.calls, 2)

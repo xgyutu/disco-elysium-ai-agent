@@ -33,6 +33,7 @@ def initial(args):
         limit=args.limit,
         requests=args.max_requests,
         solo=not args.ask_single,
+        leveling=False,
         advance=getattr(args, "advance", True),
         budget=args.budget_usd or 0,
         priced=args.model == ZHIPU_MODEL and args.url == ZHIPU_URL,
@@ -44,6 +45,7 @@ def valid(config, original):
         return False
     if (
         type(config["advance"]) is not bool
+        or type(config["leveling"]) is not bool
         or type(config["solo"]) is not bool
         or config["priced"] is not original["priced"]
     ):
@@ -51,9 +53,13 @@ def valid(config, original):
     if config["goal"] not in tuple(GOALS) or config["effort"] not in ("low", "high", "max"):
         return False
     for k, lo, hi in [("limit", 1, 300), ("requests", 1, 100), ("explore", 0, 10)]:
+        if config[k] == "unlimited":
+            continue
         if type(config[k]) is not int or not lo <= config[k] <= hi:
             return False
     b = config["budget"]
+    if b == "unlimited":
+        return config["priced"]
     if type(b) not in (int, float) or not math.isfinite(b):
         return False
     return 0 < b <= 2 if config["priced"] else b == 0
@@ -80,16 +86,23 @@ def apply(driver, config):
         raise RuntimeError("面板设置无效，停止操作")
     args.goal = GOALS[config["goal"]] or driver.default_goal
     args.effort = config["effort"]
-    args.explore = config["explore"]
-    args.limit = config["limit"]
+    args.explore = math.inf if config["explore"] == "unlimited" else config["explore"]
+    args.limit = math.inf if config["limit"] == "unlimited" else config["limit"]
     args.ask_single = not config["solo"]
+    args.leveling = config["leveling"]
     args.advance = config["advance"]
     driver.goal_key = config["goal"]
-    driver.meter.limit = config["requests"]
-    driver.meter.budget = config["budget"] or None
+    driver.meter.limit = math.inf if config["requests"] == "unlimited" else config["requests"]
+    driver.meter.budget = None if config["budget"] == "unlimited" else config["budget"] or None
 
 
 MESSAGES = {
+    "等线索": "两次未选路线，移动后重查",
+    "等选择": "模型未选，请选一句后自动继续",
+    "等跳出": "对话重复，请手动换个话题",
+    "等点击确认": "未收到回执，请点一次继续",
+    "等对白变化": "对白未确认，变化后继续",
+    "等路线变化": "寻路未确认，移动后重查",
     "运行中": "正在读取游戏状态",
     "待命": "设置已应用，点开启继续",
     "已暂停": "已停止操作，点开启继续",

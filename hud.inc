@@ -80,7 +80,7 @@ static NSString *amount(id value) {
 @property(strong) NSSecureTextField *secret;
 @property(strong) NSView *form;
 @property(strong) NSPopUpButton *goal, *effort, *limit, *requests, *explore, *budget;
-@property(strong) NSButton *solo, *autoAdvance, *saveButton, *remember;
+@property(strong) NSButton *solo, *leveling, *autoAdvance, *saveButton, *remember;
 @property BOOL expanded, compact, hasKey, pending, stored, confirmClear;
 
 - (void)refresh;
@@ -281,24 +281,25 @@ static NSString *amount(id value) {
                      selected:self.config[@"effort"]];
     self.explore = [self popup:@"任务导航"
                              y:188
-                        titles:@[ @"关闭", @"1 次", @"2 次", @"3 次", @"5 次", @"10 次" ]
-                        values:@[ @0, @1, @2, @3, @5, @10 ]
+                        titles:@[ @"关闭", @"1 次", @"2 次", @"3 次", @"5 次", @"10 次", @"无限" ]
+                        values:@[ @0, @1, @2, @3, @5, @10, @"unlimited" ]
                       selected:self.config[@"explore"]];
     self.requests = [self popup:@"请求上限"
                               y:160
-                         titles:@[ @"5 次", @"10 次", @"15 次", @"30 次", @"60 次", @"100 次" ]
-                         values:@[ @5, @10, @15, @30, @60, @100 ]
+                         titles:@[ @"5 次", @"10 次", @"15 次", @"30 次", @"60 次", @"100 次", @"无限" ]
+                         values:@[ @5, @10, @15, @30, @60, @100, @"unlimited" ]
                        selected:self.config[@"requests"]];
     self.limit = [self popup:@"操作上限"
                            y:132
-                      titles:@[ @"15 步", @"30 步", @"60 步", @"100 步", @"200 步", @"300 步" ]
-                      values:@[ @15, @30, @60, @100, @200, @300 ]
+                      titles:@[ @"15 步", @"30 步", @"60 步", @"100 步", @"200 步", @"300 步", @"无限" ]
+                      values:@[ @15, @30, @60, @100, @200, @300, @"unlimited" ]
                     selected:self.config[@"limit"]];
-    self.budget = [self popup:@"美元停止线"
-                            y:104
-                       titles:@[ @"$0.001", @"$0.005", @"$0.01", @"$0.05", @"$0.10", @"$0.50", @"$1.00" ]
-                       values:@[ @0.001, @0.005, @0.01, @0.05, @0.10, @0.50, @1.0 ]
-                     selected:self.config[@"budget"]];
+    self.budget =
+        [self popup:@"美元停止线"
+                   y:104
+              titles:@[ @"$0.001", @"$0.005", @"$0.01", @"$0.05", @"$0.10", @"$0.50", @"$1.00", @"无限" ]
+              values:@[ @0.001, @0.005, @0.01, @0.05, @0.10, @0.50, @1.0, @"unlimited" ]
+            selected:self.config[@"budget"]];
     self.budget.enabled = [self.config[@"priced"] boolValue] &&
                           [self.url isEqual:@"https://open.bigmodel.cn/api/paas/v4/chat/completions"];
     if (!self.budget.enabled) {
@@ -307,7 +308,13 @@ static NSString *amount(id value) {
         self.budget.lastItem.representedObject = self.config[@"budget"];
     }
     self.solo = [NSButton checkboxWithTitle:@"自动选唯一的普通回答" target:nil action:nil];
-    self.solo.frame = NSMakeRect(0, 77, 280, 22);
+    self.solo.frame = NSMakeRect(0, 77, 181, 22);
+    self.leveling = [NSButton checkboxWithTitle:@"自动加点" target:nil action:nil];
+    self.leveling.frame = NSMakeRect(186, 77, 102, 22);
+    self.leveling.state =
+        [self.config[@"leveling"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    self.leveling.toolTip = @"仅在助手开启且角色能自由行动时使用已有技能点。";
+    [self.form addSubview:self.leveling];
     self.solo.state = [self.config[@"solo"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
     [self.form addSubview:self.solo];
     self.autoAdvance =
@@ -359,6 +366,7 @@ static NSString *amount(id value) {
         @"requests" : self.requests.selectedItem.representedObject,
         @"budget" : self.budget.selectedItem.representedObject,
         @"solo" : @(self.solo.state == NSControlStateValueOn),
+        @"leveling" : @(self.leveling.state == NSControlStateValueOn),
         @"advance" : @(self.autoAdvance.state == NSControlStateValueOn),
         @"priced" : self.config[@"priced"]
     };

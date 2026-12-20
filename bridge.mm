@@ -118,6 +118,7 @@ static std::vector<P> objects(S ns, S name) {
 #include "facts.inc"
 #include "checkpoint.inc"
 #include "deep.inc"
+#include "level.inc"
 static bool interactive() { return NSApp.active || (testSaves && getenv("DE_TRIAL_BACKGROUND")); }
 #include "advance.inc"
 static NSDictionary *snapshot(std::map<int, P> &buttons) {
@@ -163,8 +164,10 @@ static NSDictionary *snapshot(std::map<int, P> &buttons) {
                          @"check" : @(check),
                          @"roll" : roll,
                          @"seen" : @(!next && seenResponse(item)),
-                         @"_flags" : next ? [NSSet set] : responseWrites(item)
+
                      } mutableCopy]];
+            if (!next)
+                options.lastObject[@"_flags"] = responseWrites(item, options.lastObject);
         }
         if (options.count)
             break;
@@ -271,7 +274,8 @@ static void tick() {
     if ([now[@"status"] isEqual:@"idle"] && interactive() &&
         (testSaves || (resumed && !controlEpoch && [now[@"inWorld"] boolValue]) ||
          (enabled && getenv("DE_EXPLORE") &&
-          (controlFD < 0 || [hudView.config[@"explore"] intValue] > 0))))
+          (controlFD < 0 || [hudView.config[@"explore"] isEqual:@"unlimited"] ||
+           [hudView.config[@"explore"] intValue] > 0))))
         inspectWorld(now, entities, raw);
     if (resumed && !controlEpoch && [now[@"canInvestigate"] boolValue]) {
         // One initial, read-only route preview after an explicit resume.
@@ -283,12 +287,27 @@ static void tick() {
                                          options:0
                                            error:nil] writeToFile:path(@"route-preview") atomically:YES];
     }
-    if ([now[@"options"] count] || ([now[@"position"] count] && ![now[@"moving"] boolValue]) ||
+    if (sheetOwned) {
+        if (sheetEpoch != controlEpoch || !enabled || !interactive() ||
+            [now[@"loadingSave"] boolValue] || ![now[@"status"] isEqual:@"idle"] ||
+            NSProcessInfo.processInfo.systemUptime - sheetStart > 15)
+            sheetOwned = false;
+        else if (inSheet()) {
+            sheetSeen = true;
+            if (!confirmation().length)
+                now[@"autoSheet"] = @YES;
+        } else if (sheetSeen)
+            sheetOwned = false;
+    }
+    if (now[@"autoSheet"] || [now[@"options"] count] ||
+        ([now[@"position"] count] && ![now[@"moving"] boolValue]) ||
         (testSaves && [now[@"canSave"] boolValue])) {
         addFacts(now);
         NSMutableDictionary *links = [NSMutableDictionary dictionary];
         deepFacts(now, links);
         connectGoals(now, entities, links);
+        if (enabled && (testSaves || [hudView.config[@"leveling"] boolValue]))
+            readUpgrades(now);
     }
     if (![now isEqual:last]) {
         // A queued choice belongs only to the exact snapshot that produced it.
@@ -329,6 +348,41 @@ static void tick() {
     if (!enabled || !interactive() || [now[@"loadingSave"] boolValue] ||
         [now[@"loadUnknown"] boolValue] || [now[@"confirm"] length])
         return;
+    if ([a[@"sheet"] isEqual:@"open"] && !consumed && !sheetOwned &&
+        [now[@"canInvestigate"] boolValue] && [now[@"skillPoints"] intValue] > 0 &&
+        (testSaves || [hudView.config[@"leveling"] boolValue])) {
+        if (testSaves)
+            verifyTrial();
+        sheetEpoch = controlEpoch;
+        sheetStart = NSProcessInfo.processInfo.systemUptime;
+        sheetSeen = false;
+        consumed = sheetOwned = true;
+        toggleSheet();
+        return;
+    }
+    if ([a[@"sheet"] isEqual:@"close"] && sheetOwned && now[@"autoSheet"] && inSheet()) {
+        sheetOwned = false;
+        toggleSheet();
+        return;
+    }
+    if (a[@"skill"] && sheetOwned && now[@"autoSheet"] && inSheet() && !consumed &&
+        (testSaves || [hudView.config[@"leveling"] boolValue])) {
+        if (testSaves)
+            verifyTrial();
+        consumed = true;
+        bool ok = levelSkill(a[@"skill"], now);
+        [[NSJSONSerialization dataWithJSONObject:@{
+            @"token" : token,
+            @"skill" : a[@"skill"],
+            @"ok" : @(ok)
+        }
+                                         options:0
+                                           error:nil] writeToFile:path(@"level-ack") atomically:YES];
+        sheetOwned = false;
+        if (inSheet() && !confirmation().length)
+            toggleSheet();
+        return;
+    }
     if (a[@"advance"]) {
         if (advanced || (consumed && !pressedContinue) || ![advance isEqual:a[@"advance"]] || a[@"id"] ||
             (pressedContinue && !waitingView))

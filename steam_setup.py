@@ -23,6 +23,8 @@ FILES = (
     "usage.py",
     "driver.py",
     "routes.py",
+    "planner.py",
+    "reference.py",
     "memory.py",
     "trial.py",
     "steam_entry.py",
