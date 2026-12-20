@@ -1,0 +1,5 @@
+*.dylib
+__pycache__/
+*.log
+.env*
+.DS_Store
