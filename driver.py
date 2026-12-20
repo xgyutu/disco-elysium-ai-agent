@@ -677,7 +677,18 @@ class Driver:
         if state != self.read():
             self.travel_goal = ""
             return True
-        target = choose(menu, lambda data: self.ask(state, data))
+        # The dream's lone figure is the scene's immediate interaction. Real-world
+        # journal tasks do not describe how to leave this self-contained sequence.
+        if (
+            area.startswith("Dream-")
+            and len(candidates) == 1
+            and candidates[0].get("kind") == "person"
+            and candidates[0].get("text") == "Hanged Tequila"
+        ):
+            target = candidates[0]["id"]
+            self.log("dream_target", mode="explore")
+        else:
+            target = choose(menu, lambda data: self.ask(state, data))
         if target is None:
             if state != self.read():
                 self.travel_goal = ""

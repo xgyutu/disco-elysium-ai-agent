@@ -319,9 +319,10 @@ def panel_loop(driver, game, sock):
             else:
                 suspend(f"接口 {err.code}")
         except ReplyTruncated:
-            driver.wait_for_change(state, "回复截断")
-        except (ValueError, KeyError, TypeError, IndexError):
-            driver.wait_for_change(state, "回复异常")
+            driver.wait_for_change(state, "回复截断", retry_after=5)
+        except (ValueError, KeyError, TypeError, IndexError) as err:
+            driver.log("invalid_reply", kind=type(err).__name__)
+            driver.wait_for_change(state, "回复异常", retry_after=5)
         except (TimeoutError, urllib.error.URLError):
             driver.wait_for_change(state, "连接失败")
         except RuntimeError as err:

@@ -246,6 +246,23 @@ class Navigation(unittest.TestCase):
             mock.assert_not_called()
         self.assertEqual(panel.phase_for(self.state, 0), "等对白")
 
+    def test_single_dream_figure_is_selected_without_network(self):
+        target = dict(self.person, text="Hanged Tequila")
+        state = dict(self.state, area="Dream-2", nearby=[target])
+        after = dict(state, status="dialogue", conversation=100, node=1, token="b")
+        with (
+            patch.object(self.d, "read", side_effect=[state, after]),
+            patch("driver.time.sleep"),
+            patch("driver.submit", return_value=True) as submit,
+            patch("driver.matches_ack", return_value=True),
+            patch("driver.request") as request,
+            patch.object(self.d, "log"),
+        ):
+            self.assertTrue(self.d.explore(state))
+        submit.assert_called_once_with(self.d.folder, state, target["id"])
+        request.assert_not_called()
+        self.assertEqual(self.d.stats["confirmed"], 1)
+
     def test_rejected_destination_does_not_leave_a_false_moving_status(self):
         s = self.state
         with (
