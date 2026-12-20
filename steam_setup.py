@@ -22,6 +22,7 @@ FILES = (
     "decisions.py",
     "usage.py",
     "driver.py",
+    "routes.py",
     "memory.py",
     "trial.py",
     "steam_entry.py",

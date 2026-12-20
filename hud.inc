@@ -279,10 +279,10 @@ static NSString *amount(id value) {
                        titles:@[ @"低 · low", @"中 · high", @"最高 · max" ]
                        values:@[ @"low", @"high", @"max" ]
                      selected:self.config[@"effort"]];
-    self.explore = [self popup:@"自动调查"
+    self.explore = [self popup:@"任务导航"
                              y:188
-                        titles:@[ @"关闭", @"1 个物件", @"2 个物件", @"3 个物件", @"5 个物件" ]
-                        values:@[ @0, @1, @2, @3, @5 ]
+                        titles:@[ @"关闭", @"1 次", @"2 次", @"3 次", @"5 次", @"10 次" ]
+                        values:@[ @0, @1, @2, @3, @5, @10 ]
                       selected:self.config[@"explore"]];
     self.requests = [self popup:@"请求上限"
                               y:160

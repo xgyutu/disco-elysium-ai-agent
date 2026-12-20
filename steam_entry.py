@@ -103,7 +103,7 @@ def main(argv):
             if isolated
             else ["--play", "--panel"]
         )
-        args = agent.parse(mode + ["--game", str(game), "--explore", "1", "--report", str(file)])
+        args = agent.parse(mode + ["--game", str(game), "--explore", "10", "--report", str(file)])
         args.game_args = extra
         args.steam_bridge = lib
         key = "" if isolated else os.getenv("ZHIPU_API_KEY", "")

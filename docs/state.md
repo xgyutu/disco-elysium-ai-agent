@@ -10,8 +10,8 @@
 | 候选回答 | SunshineResponseButton、SunshineContinueButton、DialogueLua.GetSimStatus | 仅接受当前可交互按钮，附带能读取的已展示与检定标记 |
 | 时间、状态与资金 | SunshineClock、DaytimeLuaFunctions、CharacterLuaFunctions、MoneyLuaFunctions | 判断时间、体力、士气和资金，保留游戏原始数值 |
 | 能力与持有物 | CharacterSheetPersister.Serialize 的内存快照、PlayerCharacter | 4 项属性、24 项技能、等级、技能点、获得和装备的物品、思维 |
-| 任务 | JournalModel.GainedTasks | 只读取得到且可见的任务，排除隐藏和取消的任务 |
-| 地点与移动 | ApplicationManager、GameController、Character、BasicEntity | 仅列出角色附近能接触的普通对话物件，排除门、容器和传送点 |
+| 任务 | JournalModel.GainedTasks | 读取可见任务的标题、说明、限时标志和已获得的子任务，排除隐藏和取消的任务 |
+| 地点与移动 | ApplicationManager、GameController、Character、BasicEntity | 用 NavMeshAgent.CalculatePath 筛选已加载区域内可达的人物、对话物件、未锁的门和区域入口 |
 | 读档 | SunshinePersistence、SunshinePersistenceLoadDataManager | 用加载内容的本地指纹匹配存档，再核对整个压缩包的 SHA-256 |
 
 普通回答只附四项属性，遇到检定再附技能。调查目标传名称和相对距离，实例编号与坐标保留在本地。只查当前候选的对话状态，避免读取后续剧情。原生桥接器不会执行模型生成的代码或任意 Lua。
@@ -19,7 +19,7 @@
 ## 当前目标、交互与等待
 
 - 面板的目标与发给模型的 objective 字段相同。选择调查对象后沿用这个目标，直到对话结束。没有具体调查对象时参考目标偏好和已获得且可见的任务，优先沿用未完成的任务。面板显示的是行动计划和已发起的操作，不显示模型推理过程。
-- 地面能否点选与物件能否交互是两项检查。先核对场景、输入锁、视角、角色脚本运动和导航网格。地面不可点选时还要求游戏返回活动指针且没有地面落点。物件必须可访问、可交互且可触发对话。通过 BasicEntity.Interact 请求游戏自行选择站位并靠近物件，不传送，不改控制锁，不调用强制对话。
+- 地面能否点选与物件能否交互是两项检查。先核对场景、输入锁、视角、角色脚本运动和导航网格。地面不可点选时还要求游戏返回活动指针且没有地面落点。普通物件必须可访问、可交互且可触发对话。门和区域入口另行检查锁定状态。按导航路径拐点计算距离，不限制搜索半径。移动或读档会使路径缓存失效，原地最多保留 45 秒，发起交互前复查所选路径。通过 BasicEntity.Interact 请求游戏自行选择站位并靠近物件，不传送，不改控制锁，不调用强制对话。
 - 开场核对 SpecialView、RedButtonSwitch 和非账本的等待按钮。对白核对 DialogueView、ConversationView.get_isWaitingForContinue、对话输入许可与响应菜单状态。只调用对应的 WasClicked 或 HandleContinueButtonClick。每个读档分支的同一等待节点只补一次。每次都等令牌稳定，在主线程重新校验，检查回执及后续状态。无法确认时交还玩家。
 
 ## 防止串档与遗忘

@@ -242,7 +242,7 @@ def panel_loop(driver, game, sock):
         def suspend(label):
             nonlocal blocked
             blocked = epoch
-            driver.destination = ""
+            driver.destination = driver.travel_goal = ""
             driver.log("suspend", reason=label)
             panel.update(driver, label, True)
 
@@ -304,6 +304,15 @@ def run(args, key, folder):
                 else Path.home() / "Library/Application Support/Disco AI/AssistantMemory"
             )
             driver.checkpoints = Checkpoints(target, Store(location))
+        if args.play and hasattr(args, "steam_bridge"):
+            driver.preferences = args.steam_bridge.parent.parent / "preferences.json"
+            try:
+                config = json.loads(driver.preferences.read_bytes())
+                if panel.valid(config, driver.original):
+                    panel.apply(driver, config)
+                    driver.original = config
+            except (OSError, ValueError):
+                pass
         panel.write(
             folder,
             "config",
@@ -366,7 +375,7 @@ def parse(argv=None):
     parser.add_argument("--game", type=Path, default=GAME)
     parser.add_argument("--limit", type=int, default=30, help="总操作上限，包括继续")
     parser.add_argument(
-        "--explore", type=int, default=0, metavar="N", help="最多调查 N 个附近物件"
+        "--explore", type=int, default=0, metavar="N", help="最多执行 N 次调查或换区"
     )
     parser.add_argument("--effort", choices=("low", "high", "max"), default="high")
     parser.add_argument("--max-requests", type=int, default=15)

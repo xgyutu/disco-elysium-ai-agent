@@ -6,6 +6,7 @@ import subprocess
 import time
 
 import disco_vault
+import routes
 from context import text
 from decisions import ZHIPU_MODEL, ZHIPU_URL
 from usage import ratio
@@ -102,13 +103,13 @@ MESSAGES = {
     "继续中": "已点继续，等游戏确认",
     "请手动": "未能推进，请手动点一次",
     "核对中": "正在校验模型选择",
-    "等对白": "等对话，或在设置中开启调查",
-    "调查完成": "可在设置中增加调查数",
+    "等对白": "等对话，或开启任务导航",
+    "调查完成": "可在设置中增加导航次数",
     "等提示": "请先处理角色身旁的提示",
     "等操作": "游戏暂时锁定了场景操作",
-    "等目标": "附近没有可调查的对话物件",
+    "等目标": "没有可达目标，请检查门锁",
     "等选项": "等待游戏显示可用选项",
-    "调查中": "正在检查可调查的物件",
+    "调查中": "正在检查任务与可达路线",
     "选答中": "正在核对对话选项",
     "移动中": "正在走向调查目标",
     "需接管": "未确认进展，请手动接管",
@@ -125,7 +126,7 @@ MESSAGES = {
     "待核对": "游戏状态已变化，放弃旧选择",
     "不可识别": "未能读取游戏状态，暂停操作",
     "等场景": "请先回到可自由行动的场景",
-    "等新目标": "附近已查完，请换个位置",
+    "等新目标": "路线已查完，可手动换区",
 }
 
 TARGET_NAMES = {
@@ -136,18 +137,22 @@ TARGET_NAMES = {
 
 
 def target_name(label):
-    return TARGET_NAMES.get(label, "房间物件")
+    return routes.NAMES.get(label, text(label, 36) if label else "房间物件")
 
 
 def objective(driver):
     """Present the task being pursued, without asking a model to explain itself."""
+    if getattr(driver, "travel_goal", ""):
+        return driver.travel_goal
+    if driver.activity.subject and driver.task_title:
+        return "推进任务 · " + driver.task_title
     name = getattr(driver, "destination", "") or driver.activity.subject
     if name:
         return {
             "破窗": "调查破窗，查明碎裂原因",
             "浴室镜子": "检查镜子，了解自己的状况",
             "吊扇": "检查吊扇，寻找线索",
-        }.get(name, "检查房间物件，寻找线索")
+        }.get(name, "调查" + name + "，寻找线索")
     if getattr(driver, "opening", False):
         return "先清醒过来，弄清处境"
     mode = getattr(driver, "goal_key", "default")
@@ -172,7 +177,7 @@ def observe_task(driver, state):
             driver.opening = False
         if "tasks" in state:
             titles = [text(v, 50) for v in state["tasks"] if isinstance(v, str) and v.strip()]
-            if driver.task_title not in titles:
+            if driver.task_title not in titles and not driver.activity.subject:
                 driver.task_title = titles[0] if titles else ""
         driver.location_goal = bool(
             driver.args.explore > len(driver.explored) and state.get("nearby")
@@ -195,7 +200,7 @@ def update(driver, phase, lock=None, *, action=None, timer=False):
         driver.phase_since = 0
     elif (
         phase != driver.phase
-        or action != getattr(driver, "action_line", "")
+        or (phase != "移动中" and action != getattr(driver, "action_line", ""))
         or not getattr(driver, "phase_since", 0)
     ):
         driver.phase_since = time.time()
@@ -309,6 +314,11 @@ def receive(driver, sock):
             "config",
             dict(settings=config, url=target, hasKey=bool(key), stored=key is disco_vault.SAVED),
         )
+        if hasattr(driver, "preferences") and target == ZHIPU_URL:
+            try:
+                write(driver.preferences.parent, driver.preferences.name, config)
+            except OSError:
+                driver.log("preferences_unavailable")
         sock.send(b"ok" if key else b"empty")
         update(driver, "待命")
     except (disco_vault.KeychainError, subprocess.SubprocessError, OSError):
@@ -337,7 +347,10 @@ class Activity:
 
     def event(self, kind, state=None, label="", finished=False):
         item = None
-        if kind == "explore":
+        if kind == "travel":
+            item = label
+            self.queue(label + "。")
+        elif kind == "explore":
             item = "走近并调查" + target_name(label)
         elif kind in ("model", "single"):
             item = "选择「" + text(label, 32) + "」"

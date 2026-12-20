@@ -212,7 +212,8 @@ static void deepFacts(NSMutableDictionary *state) {
         P journal = property(nullptr, klass("Sunshine.Journal", "JournalModel"), "SINGLETON");
         if (journal) {
             NSMutableArray *active = [NSMutableArray array], *done = [NSMutableArray array];
-            for (P task : listEntries(field(journal, "GainedTasks"), 128)) {
+            NSMutableArray *goals = [NSMutableArray array];
+            for (P task : listEntries(field(journal, "GainedTasks"), 256)) {
                 if (cls(task) != klass("Sunshine.Journal", "JournalTask") ||
                     !value<bool>(call(task, "get_IsVisible"), "Boolean") ||
                     value<bool>(call(task, "get_IsSecret"), "Boolean") ||
@@ -224,10 +225,32 @@ static void deepFacts(NSMutableDictionary *state) {
                 if (value<bool>(call(task, "get_IsDone"), "Boolean")) {
                     if (done.count < 5)
                         [done addObject:name];
-                } else if (active.count < 12)
+                } else {
                     [active addObject:name];
+                    NSMutableDictionary *goal = [@{@"title" : name} mutableCopy];
+                    [goals addObject:goal];
+                    try {
+                        goal[@"timed"] = @(value<bool>(call(task, "get_IsTimed"), "Boolean"));
+                        goal[@"description"] = str(call(task, "get_LocalizedDescription"));
+                        NSMutableArray *steps = [NSMutableArray array];
+                        goal[@"steps"] = steps;
+                        for (P item : listEntries(field(task, "GainedSubtasks"), 64)) {
+                            if (cls(item) != klass("Sunshine.Journal", "JournalSubtask") ||
+                                !value<bool>(call(item, "get_IsVisible"), "Boolean") ||
+                                value<bool>(call(item, "get_IsDone"), "Boolean") ||
+                                value<bool>(call(item, "get_IsCanceled"), "Boolean") ||
+                                value<bool>(call(item, "get_IsSecret"), "Boolean"))
+                                continue;
+                            NSString *step = str(call(item, "get_LocalizedName"));
+                            if (step.length)
+                                [steps addObject:step];
+                        }
+                    } catch (S) {
+                    }
+                }
             }
             state[@"tasks"] = active;
+            state[@"journal"] = goals;
             state[@"completed"] = done;
         }
     } catch (S) {

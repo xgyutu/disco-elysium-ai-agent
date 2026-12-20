@@ -183,10 +183,14 @@ static void publish(NSDictionary *state) {
                                        error:nil] writeToFile:path(@"state") atomically:YES];
 }
 static void tick() {
+    static bool closingTrial = false;
+    if (closingTrial)
+        return;
     ensureHUD();
     static NSDictionary *last;
     static NSString *token;
     static bool consumed, advanced, pressedContinue;
+    static bool resumed = false;
     if (!lib) {
         NSString *binary = [NSBundle.mainBundle.privateFrameworksPath
             stringByAppendingPathComponent:@"GameAssembly.dylib"];
@@ -204,7 +208,8 @@ static void tick() {
         [NSTimer scheduledTimerWithTimeInterval:0.05
                                         repeats:YES
                                           block:^(NSTimer *watch) {
-                                            if (!lib || access(folder.fileSystemRepresentation, F_OK) ||
+                                            if (closingTrial || !lib ||
+                                                access(folder.fileSystemRepresentation, F_OK) ||
                                                 !thread_current()) {
                                                 [watch invalidate];
                                                 return;
@@ -225,6 +230,11 @@ static void tick() {
     if (!testSaves && controlFD >= 0 && [now[@"status"] isEqual:@"idle"]) {
         try {
             P v = call(nullptr, "GetCurrentView", klass("Sunshine.Views", "ViewController"));
+            if (!resumed && !enabled && !controlEpoch && v &&
+                cls(v) == klass("Sunshine.Views", "MainMenuView") && ![now[@"inWorld"] boolValue] &&
+                ![now[@"loadingSave"] boolValue] && ![now[@"loadUnknown"] boolValue] &&
+                first("MainMenuList") && !confirmation().length)
+                now[@"canResume"] = @YES;
             if (v && (cls(v) == klass("Sunshine.Views", "LoadView") ||
                       cls(v) == klass("Sunshine.Views", "LobbyView")))
                 now[@"resetMemory"] = @YES;
@@ -247,12 +257,25 @@ static void tick() {
     NSString *advance = advanceSignal(now, waitingView);
     if (advance)
         now[@"advance"] = advance;
+    // Validate and consume the same action even if a new file arrives during the scan.
+    NSData *raw = [NSData dataWithContentsOfFile:path(@"action")];
     std::map<int, P> entities;
     if ([now[@"status"] isEqual:@"idle"] && interactive() &&
-        (testSaves || (enabled && getenv("DE_EXPLORE") &&
-                       (controlFD < 0 || [hudView.config[@"explore"] intValue] > 0))))
-        inspectWorld(now, entities);
-    if ([now[@"options"] count] || [now[@"nearby"] count] ||
+        (testSaves || (resumed && !controlEpoch && [now[@"inWorld"] boolValue]) ||
+         (enabled && getenv("DE_EXPLORE") &&
+          (controlFD < 0 || [hudView.config[@"explore"] intValue] > 0))))
+        inspectWorld(now, entities, raw);
+    if (resumed && !controlEpoch && [now[@"canInvestigate"] boolValue]) {
+        // One initial, read-only route preview after an explicit resume.
+        resumed = false;
+        [[NSJSONSerialization dataWithJSONObject:@{
+            @"count" : @([now[@"nearby"] count]),
+            @"position" : now[@"position"]
+        }
+                                         options:0
+                                           error:nil] writeToFile:path(@"route-preview") atomically:YES];
+    }
+    if ([now[@"options"] count] || ([now[@"position"] count] && ![now[@"moving"] boolValue]) ||
         (testSaves && [now[@"canSave"] boolValue])) {
         addFacts(now);
         deepFacts(now);
@@ -271,18 +294,24 @@ static void tick() {
     }
     if (!armed || (!testSaves && !interactive()))
         return;
-    NSData *raw = [NSData dataWithContentsOfFile:path(@"action")];
     if (!raw)
         return;
     unlink(path(@"action").fileSystemRepresentation);
     NSDictionary *a = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
     if (![a isKindOfClass:NSDictionary.class] || ![token isEqual:a[@"token"]])
         return;
+    if (!testSaves && !consumed && [now[@"canResume"] boolValue] && [a[@"control"] isEqual:@"resume"] &&
+        !enabled && !controlEpoch) {
+        consumed = resumed = true;
+        call(require(first("SunshinePersistence"), "persistence"), "LoadNewest");
+        return;
+    }
     if (testSaves && [a[@"control"] isKindOfClass:NSString.class]) {
         if (!interactive() && ![a[@"control"] isEqual:@"quit"])
             return;
         consumed = true;
         testControl(a[@"control"], now);
+        closingTrial = [a[@"control"] isEqual:@"quit"];
         publish(@{@"status" : @"submitted", @"action" : a[@"control"], @"token" : token});
         last = nil;
         return;

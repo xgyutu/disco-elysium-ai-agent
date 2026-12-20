@@ -6,6 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 import panel
+import routes
 from context import DecisionCache, Notebook, fingerprint, text
 from decisions import choose, parse_choice, request
 from usage import Meter
@@ -71,6 +72,9 @@ class Driver:
         self.stats = Counter()
         self.used = set()
         self.explored = set()
+        self.failed_routes = set()
+        self.traversed = set()
+        self.travel_goal = ""
         self.visits = Counter()
 
     def read(self):
@@ -90,6 +94,18 @@ class Driver:
 
     def ask(self, state, menu):
         data = self.book.data(state, menu, self.args.goal, panel.objective(self))
+        plans = (
+            routes.ranked(state, self.targets(state), self.task_title)[0]
+            if menu.get("speaker") == "任务规划"
+            else None
+        )
+
+        def validate(raw):
+            if plans is None:
+                return raw
+            choice, self.task_title = routes.unpack(raw, len(data["choices"]), plans)
+            return choice
+
         cache_key = fingerprint(
             [
                 self.args.url,
@@ -103,7 +119,7 @@ class Driver:
         if hit is not None:
             self.stats["local_hits"] += 1
             self.log("local_hit")
-            return hit
+            return validate(hit)
         self.meter.begin()
         kind = "调查目标" if state.get("status") == "idle" else "回答"
         panel.update(
@@ -122,9 +138,10 @@ class Driver:
         finally:
             if len(self.meter.rows) < self.meter.calls:
                 usage({})
-        if parse_choice(result, len(data["choices"])):
+        checked = validate(result)
+        if parse_choice(checked, len(data["choices"])):
             self.cache.put(cache_key, result)
-        return result
+        return checked
 
     def advance_key(self, state):
         kind = state.get("advance")
@@ -335,51 +352,67 @@ class Driver:
         return False
 
     def targets(self, state):
-        return [
-            o
-            for o in state.get("nearby", [])
-            if o["id"] not in self.explored
-            and (state.get("area", ""), o["text"]) not in self.book.targets
-        ]
+        area = state.get("area", "")
+        available = []
+        back = []
+        for o in state.get("nearby", []):
+            if (area, o["id"]) in self.failed_routes or o["id"] in self.explored:
+                continue
+            if o.get("kind") == "exit":
+                dest = o.get("to", "")
+                if not dest or dest == area or (area, dest) in self.traversed:
+                    continue
+                if (dest, area) in self.traversed:
+                    back.append(o)
+                    continue
+            elif (area, o["text"]) in self.book.targets:
+                continue
+            available.append(o)
+        return available or back
 
     def explore(self, state):
-        if (
-            state["status"] != "idle"
-            or not panel.can_investigate(state)
-            or state.get("moving")
-            or not state.get("nearby")
-            or state.get("confirm")
-        ):
+        if not panel.can_investigate(state):
             return False
-        panel.update(self, "调查中", action=f"检查 {len(self.targets(state))} 个附近物件")
+        candidates = self.targets(state)
+        if not candidates:
+            return False
+        area = state.get("area", "")
+        plans, _ = routes.ranked(state, candidates, self.task_title)
+        self.travel_goal = "按任务紧迫性和可达性选路线"
+        menu = routes.menu(state, candidates, self.task_title)
+        panel.update(self, "规划中", action=f"{len(plans)} 个任务 · {len(candidates)} 条可达路线")
         time.sleep(1.25)
         if state != self.read():
+            self.travel_goal = ""
             return True
-        # The model sees descriptions, never the native instance IDs or coordinates.
-        menu = dict(
-            speaker="调查目标", line="选择一个值得调查的近处物件，走近并检查。", options=[]
-        )
-        for o in self.targets(state):
-            menu["options"].append(
-                dict(o, text=f"{o['text']}（距离约 {o['distance'] / 10:.1f}）")
-            )
-        if not menu["options"]:
-            return False
         target = choose(menu, lambda data: self.ask(state, data))
         if target is None:
             self.log("manual", mode="explore")
             return False
-        index = next(i for i, o in enumerate(menu["options"]) if o["id"] == target)
+        item = next(o for o in candidates if o["id"] == target)
         if not submit(self.folder, state, target):
+            self.travel_goal = ""
             self.log("discarded", mode="explore")
             return True
+        kind = item.get("kind", "object")
+        label = routes.label(item)
         self.stats["submitted"] += 1
-        name = next(o["text"] for o in state["nearby"] if o["id"] == target)
-        target_name = panel.target_name(name)
-        self.destination = target_name
-        panel.update(self, "调查中", action=f"检查{target_name}，等游戏确认", timer=True)
-        self.log("submitted", mode="explore", choice=index + 1, options=len(menu["options"]))
-        deadline = time.monotonic() + 40
+        self.destination = label
+        self.travel_goal = self.task_title or routes.KINDS[kind] + label
+        panel.update(
+            self, "寻路中", action=f"前往{label} · 约{item['distance'] / 10:.0f}米", timer=True
+        )
+        self.log(
+            "submitted",
+            mode="explore",
+            kind=kind,
+            distance=item["distance"],
+            options=len(menu["options"]),
+        )
+        started = last_move = time.monotonic()
+        deadline = started + max(60, min(900, 45 + item["distance"] / 4))
+        last_pos = state.get("position")
+        last_distance = None
         moved = False
         while time.monotonic() < deadline:
             time.sleep(0.25)
@@ -388,28 +421,82 @@ class Driver:
                 after.get("loadEpoch") != state.get("loadEpoch")
                 or after.get("loadingSave")
                 or after.get("epoch") != state.get("epoch")
+                or not after.get("active")
+                or not after.get("enabled")
+                or after.get("confirm")
             ):
                 self.log("interrupted")
                 return False
+            now = time.monotonic()
             if not matches_ack(self.folder, state, target):
                 if after["token"] != state["token"] and not (self.folder / "action").is_file():
+                    self.destination = self.travel_goal = ""
+                    self.failed_routes.add((area, target))
                     self.log("rejected", mode="explore")
+                    return True
+                if now - started > 6:
                     return False
                 continue
-            if after.get("position") and state.get("position") != after["position"]:
-                if not moved:
-                    panel.update(self, "移动中", action=f"正在走向{target_name}", timer=True)
+            if after.get("position") and after["position"] != last_pos:
+                last_pos = after["position"]
+                deadline = max(deadline, now + 45)
+                last_move = now
+                remaining = after.get("remaining")
+                if not moved or (remaining is not None and remaining != last_distance):
+                    hint = f"余约{remaining}米 · {label}" if remaining else f"走向{label}"
+                    panel.update(self, "移动中", action=hint, timer=True)
+                    last_distance = remaining
                 moved = True
-            if node(after):
+            arrived = (
+                kind == "exit"
+                and after.get("area") == item.get("to")
+                and after.get("area") != area
+                and after.get("inWorld")
+                and after.get("position")
+                and not after.get("loading")
+            )
+            opened = kind == "door" and target in after.get("openDoors", [])
+            if node(after) or arrived or opened:
                 self.explored.add(target)
                 self.stats["explore"] += 1
-                self.activity.event("explore", state, name)
-                self.destination = ""
+                if arrived:
+                    self.traversed.add((area, after["area"]))
+                if node(after):
+                    self.activity.event("explore", state, item["text"])
+                    self.activity.subject = label
+                else:
+                    self.activity.event(
+                        "travel", state, ("到达" if arrived else "已打开") + label
+                    )
+                self.destination = self.travel_goal = ""
                 self.stats["confirmed"] += 1
-                self.log("observed", mode="explore", to=node(after), moved=moved)
-                self.book.confirm(state, "explore", name, after)
-                panel.update(self, "运行中")
+                self.log(
+                    "observed",
+                    mode="explore",
+                    kind=kind,
+                    to=node(after),
+                    moved=moved,
+                    area_changed=arrived,
+                )
+                if node(after):
+                    self.book.confirm(state, "explore", item["text"], after)
+                panel.update(self, "运行中", action="已到达，重新检查任务")
                 self.meter.write(self.stats)
+                return True
+            if now - last_move > 24 and after.get("moving"):
+                self.log("route_stalled", kind=kind)
+                return False
+            if after.get("loading") or (kind == "exit" and after.get("area") != area):
+                if self.phase != "换区中":
+                    panel.update(self, "换区中", action=f"等待进入{label}", timer=True)
+                continue
+            if after.get("canInvestigate") is False and not after.get("moving"):
+                continue
+            if now - last_move > 12 and after.get("canInvestigate") and not after.get("moving"):
+                self.failed_routes.add((area, target))
+                self.destination = self.travel_goal = ""
+                self.log("route_stalled", kind=kind)
+                panel.update(self, "改道中", action="原路未能推进，换个目标")
                 return True
         self.stats["unconfirmed"] += 1
         self.log("unconfirmed", mode="explore", moved=moved)
@@ -426,4 +513,7 @@ class Driver:
         self.task_title = ""
         self.visits.clear()
         self.explored.clear()
+        self.traversed.clear()
+        self.failed_routes.clear()
+        self.travel_goal = ""
         self.activity.event("reset")
