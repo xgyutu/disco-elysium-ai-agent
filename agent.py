@@ -80,7 +80,14 @@ def launch(args, folder, panel_fd=None):
         build_bridge(lib)
     if args.profile:
         return trial.launch(
-            args.profile, args.game, lib, folder, True, args.background, args.explore, panel_fd
+            args.profile,
+            args.game,
+            lib,
+            folder,
+            True,
+            args.background,
+            args.explore,
+            panel_fd,
         )
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DE_", "ZHIPU_"))}
     if panel_fd is not None:
@@ -212,6 +219,7 @@ def panel_loop(driver, game, sock):
             args.explore - driver.stats["explore"],
             explored=driver.stats["explore"] if args.explore else 0,
             has_target=bool(driver.targets(state)),
+            has_frontier=bool(driver.frontiers(state)),
         )
         phase = driver.waiting_phase(state, phase)
         if not state.get("enabled") and blocked is not None and epoch == blocked + 1:
@@ -228,7 +236,15 @@ def panel_loop(driver, game, sock):
                 phase,
                 False,
                 timer=phase
-                in ("初始化", "等点击", "等移动", "读档中", "等选项", "移动中", "等操作"),
+                in (
+                    "初始化",
+                    "等点击",
+                    "等移动",
+                    "读档中",
+                    "等选项",
+                    "移动中",
+                    "等操作",
+                ),
             )
         if (
             not state.get("active")
@@ -256,7 +272,10 @@ def panel_loop(driver, game, sock):
         try:
             if driver.train(state):
                 continue
-            if phase == "等点击":
+            if phase == "收集中":
+                if not driver.collect(state):
+                    driver.wait_for_change(state, "等物品变化")
+            elif phase == "等点击":
                 if not driver.advance(state):
                     driver.wait_for_change(state, "等点击确认")
             elif phase == "选答中" and playable(state) and state["token"] not in driver.used:
@@ -265,10 +284,16 @@ def panel_loop(driver, game, sock):
             elif phase == "调查中":
                 if not driver.explore(state):
                     driver.wait_for_change(state, "等路线变化")
+            elif phase == "探索中":
+                if not driver.scout(state):
+                    driver.wait_for_change(state, "等探索路线")
         except disco_vault.KeychainError:
             suspend("钥匙串")
         except urllib.error.HTTPError as err:
-            suspend(f"接口 {err.code}")
+            if err.code in (408, 409, 425, 429) or 500 <= err.code < 600:
+                driver.wait_for_change(state, f"接口 {err.code}")
+            else:
+                suspend(f"接口 {err.code}")
         except ReplyTruncated:
             driver.wait_for_change(state, "回复截断")
         except (ValueError, KeyError, TypeError, IndexError):

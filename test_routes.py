@@ -18,10 +18,20 @@ class Navigation(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.d = Driver(options(), "", Path(folder.name), None)
         self.person = dict(
-            id=1, text="Klaasje", kind="person", distance=1280, to="", **{"continue": False}
+            id=1,
+            text="Klaasje",
+            kind="person",
+            distance=1280,
+            to="",
+            **{"continue": False},
         )
         self.door = dict(
-            id=2, text="stairs", kind="exit", to="B", distance=1137, **{"continue": False}
+            id=2,
+            text="stairs",
+            kind="exit",
+            to="B",
+            distance=1137,
+            **{"continue": False},
         )
         self.state = dict(
             enabled=True,
@@ -71,12 +81,29 @@ class Navigation(unittest.TestCase):
 
         m = routes.menu(self.state, self.state["nearby"], "")
         payload = dict(
-            speaker=m["speaker"], line=m["line"], choices=[o["text"] for o in m["options"]]
+            speaker=m["speaker"],
+            line=m["line"],
+            choices=[o["text"] for o in m["options"]],
         )
         with patch("driver.request", side_effect=answer), patch.object(self.d, "log"):
             self.d.ask(self.state, payload)
         self.assertEqual(self.d.task_title, "询问卡拉洁")
         self.assertEqual(self.d.meter.calls, 1)
+
+    def test_free_exploration_keeps_active_long_term_task(self):
+        self.d.task_title = "询问卡拉洁"
+        menu = routes.menu(self.state, self.state["nearby"], self.d.task_title)
+        payload = dict(
+            speaker=menu["speaker"],
+            line=menu["line"],
+            choices=[o["text"] for o in menu["options"]],
+        )
+        with (
+            patch("driver.request", return_value='{"choice":1,"task":0}'),
+            patch.object(self.d, "log"),
+        ):
+            self.d.ask(self.state, payload)
+        self.assertEqual(self.d.task_title, "询问卡拉洁")
 
     def test_return_when_no_other_routes_prevent_ping_pong(self):
         self.d.traversed.add(("B", "A"))
@@ -87,6 +114,73 @@ class Navigation(unittest.TestCase):
         self.assertFalse(self.d.targets(self.state))
         self.d.reset_memory()
         self.assertEqual(len(self.d.targets(self.state)), 2)
+
+    def test_failed_route_recovers_after_cooldown(self):
+        with patch("driver.time.monotonic", return_value=100):
+            self.d.fail_route("A", 1)
+            self.assertEqual(self.d.targets(self.state), [self.door])
+        with patch("driver.time.monotonic", return_value=146):
+            self.assertIn(self.person, self.d.targets(self.state))
+
+    def test_visited_exit_recovers_after_cooldown_and_task_change(self):
+        self.d.explored.add(2)
+        self.d.traversed.add(("A", "B"))
+        self.d.route_visits[("A", "B")] = 280
+        with patch("driver.time.monotonic", return_value=100):
+            self.assertNotIn(self.door, self.d.targets(self.state))
+            changed = dict(self.state, tasks=["新任务"])
+            self.assertIn(self.door, self.d.targets(changed))
+        self.d.traversed.add(("A", "B"))
+        self.d.route_visits[("A", "B")] = 280
+        with patch("driver.time.monotonic", return_value=281):
+            self.assertIn(self.door, self.d.targets(changed))
+
+    def test_previously_visited_person_is_reconsidered_after_task_progress(self):
+        self.d.explored.add(self.person["id"])
+        self.d.visited_steps.add(self.d.step_identity(self.state, self.person))
+        self.assertNotIn(self.person, self.d.targets(self.state))
+        changed = dict(self.state, tasks=["新任务"])
+        self.assertIn(self.person, self.d.targets(changed))
+
+    def test_transient_failure_retries_with_backoff(self):
+        with (
+            patch("driver.time.monotonic", return_value=100),
+            patch.object(self.d, "log"),
+        ):
+            self.d.wait_for_change(self.state, "回复异常")
+        with patch("driver.time.monotonic", return_value=129):
+            self.assertEqual(self.d.waiting_phase(self.state, "调查中"), "回复异常")
+        with (
+            patch("driver.time.monotonic", return_value=130),
+            patch.object(self.d, "log"),
+        ):
+            self.assertEqual(self.d.waiting_phase(self.state, "调查中"), "调查中")
+            self.d.wait_for_change(self.state, "回复异常")
+        with patch("driver.time.monotonic", return_value=189):
+            self.assertEqual(self.d.waiting_phase(self.state, "调查中"), "回复异常")
+        with patch("driver.time.monotonic", return_value=190):
+            self.assertEqual(self.d.waiting_phase(self.state, "调查中"), "调查中")
+
+    def test_bad_model_reply_does_not_consume_dialogue(self):
+        state = dict(
+            self.state,
+            status="dialogue",
+            conversation=10,
+            node=2,
+            options=[
+                dict(id=1, text="A", **{"continue": False}),
+                dict(id=2, text="B", **{"continue": False}),
+            ],
+        )
+        with (
+            patch.object(self.d, "read", return_value=state),
+            patch("driver.time.sleep"),
+            patch("driver.choose", side_effect=ValueError),
+        ):
+            with self.assertRaises(ValueError):
+                self.d.step(state)
+        self.assertNotIn(state["token"], self.d.used)
+        self.assertFalse(self.d.visits)
 
     def test_arrival_does_not_require_immediate_next_move(self):
         s = self.state
@@ -102,6 +196,45 @@ class Navigation(unittest.TestCase):
             self.assertTrue(self.d.explore(s))
         self.assertIn(("A", "B"), self.d.traversed)
         self.assertEqual(self.d.stats["confirmed"], 1)
+
+    def test_open_container_then_collect(self):
+        container = dict(
+            id=4, text="cabinet", kind="container", distance=10, to="", **{"continue": False}
+        )
+        state = dict(self.state, nearby=[container])
+        opened = dict(state, status="loot", loot=7, token="loot")
+        finished = dict(state, token="done")
+        with (
+            patch.object(self.d, "read", side_effect=[state, opened, finished]),
+            patch("driver.time.sleep"),
+            patch("driver.submit", return_value=True),
+            patch("driver.matches_ack", return_value=True),
+            patch("driver.choose", return_value=4),
+            patch.object(self.d, "log"),
+        ):
+            self.assertTrue(self.d.explore(state))
+            self.assertTrue(self.d.collect(opened))
+        self.assertEqual(self.d.stats["confirmed"], 2)
+        self.assertEqual(panel.phase_for(opened, 1), "收集中")
+
+    def test_scouts_reachable_ground_when_no_target_is_left(self):
+        state = dict(
+            self.state,
+            position=[0, 0, 0],
+            nearby=[],
+            waypoints=[dict(position=[160, 0, 0], distance=160)],
+        )
+        arrived = dict(state, position=[160, 0, 0], token="after", moving=False)
+        (self.d.folder / "scout-ack").write_text(json.dumps(dict(token="a", scout=1)))
+        with (
+            patch.object(self.d, "read", side_effect=[state, arrived]),
+            patch("driver.time.sleep"),
+            patch.object(self.d, "log"),
+        ):
+            self.assertTrue(self.d.scout(state))
+        self.assertEqual(self.d.stats["confirmed"], 1)
+        self.assertFalse(self.d.frontiers(state))
+        self.assertEqual(panel.phase_for(state, 1, has_target=False, has_frontier=True), "探索中")
 
     def test_navigation_disabled_and_no_network_if_stale(self):
         with (
@@ -151,7 +284,8 @@ class Navigation(unittest.TestCase):
             dict(check=True, roll=dict(type="red", pct=True)),
         ]
         data = self.d.book.data(
-            dict(self.state, options=options), dict(speaker="a", line="?", choices=list("abcde"))
+            dict(self.state, options=options),
+            dict(speaker="a", line="?", choices=list("abcde")),
         )
         self.assertEqual(data["seen"], [1])
         self.assertEqual(data["world"]["highChance"], [2, 1])
@@ -228,7 +362,8 @@ class Navigation(unittest.TestCase):
             self.d.waiting_phase(dict(self.state, token="changed"), "调查中"), "等线索"
         )
         self.assertEqual(
-            self.d.waiting_phase(dict(self.state, position=[1, 2, 3]), "调查中"), "调查中"
+            self.d.waiting_phase(dict(self.state, position=[1, 2, 3]), "调查中"),
+            "调查中",
         )
 
     def test_offline_tool_is_scoped(self):
@@ -239,7 +374,9 @@ class Navigation(unittest.TestCase):
     def test_lookup_once_then_validate_model_choice(self):
         m = routes.menu(self.state, self.state["nearby"], "")
         payload = dict(
-            speaker=m["speaker"], line=m["line"], choices=[o["text"] for o in m["options"]]
+            speaker=m["speaker"],
+            line=m["line"],
+            choices=[o["text"] for o in m["options"]],
         )
         with (
             patch("driver.request", side_effect=['{"wiki":1}', '{"task":1,"choice":1}']),

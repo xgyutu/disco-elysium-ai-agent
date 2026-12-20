@@ -173,7 +173,8 @@ class SessionTests(unittest.TestCase):
         m.record(dict(prompt=90, output=30, cached=9))
         total = m.summary()
         self.assertEqual(
-            self.packet(settings=dict(self.config, effort="low", goal="safe", limit=60)), "ok"
+            self.packet(settings=dict(self.config, effort="low", goal="safe", limit=60)),
+            "ok",
         )
         self.assertEqual(self.driver.args.effort, "low")
         self.assertEqual(self.driver.args.limit, 60)
@@ -311,7 +312,10 @@ class SessionTests(unittest.TestCase):
             usage(dict(prompt=63, output=33, cached=0))
             return '{"choice":1}'
 
-        with patch("driver.request", side_effect=respond), patch.object(self.driver, "log"):
+        with (
+            patch("driver.request", side_effect=respond),
+            patch.object(self.driver, "log"),
+        ):
             self.driver.ask(dict(STATE, status="idle"), MENU)
         self.assertEqual(self.driver.meter.calls, 1)
         info = json.loads((self.root / "hud").read_text())
@@ -338,6 +342,7 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(panel.phase_for(dict(base, **changes), 1), expected)
         self.assertEqual(panel.phase_for(base, 0, explored=1), "调查完成")
         self.driver.explored.add(2)
+        self.driver.visited_steps.add(self.driver.step_identity(base, base["nearby"][0]))
         self.assertEqual(self.driver.targets(base), [])
         self.assertEqual(panel.phase_for(base, 1, has_target=False), "等新目标")
 
@@ -397,7 +402,10 @@ class SessionTests(unittest.TestCase):
             usage(dict(prompt=200, output=10, cached=0))
             return '{"choice":1}'
 
-        with patch("driver.request", side_effect=respond), patch.object(self.driver, "log"):
+        with (
+            patch("driver.request", side_effect=respond),
+            patch.object(self.driver, "log"),
+        ):
             self.driver.ask(STATE, MENU)
         self.driver.activity.event("model", STATE, finished=True)
         self.assertNotEqual(panel.objective(self.driver), start["objective"])
@@ -447,11 +455,15 @@ class SessionTests(unittest.TestCase):
         ):
             self.assertTrue(self.driver.advance(s))
         self.assertFalse((self.root / "action").exists())
-        with patch.object(self.driver, "log"), patch.object(self.driver, "read", return_value=s):
+        with (
+            patch.object(self.driver, "log"),
+            patch.object(self.driver, "read", return_value=s),
+        ):
             self.assertTrue(self.driver.submit_advance(s))
             action = self.root / "action"
             self.assertEqual(
-                json.loads(action.read_text()), dict(token=s["token"], advance="subtitle")
+                json.loads(action.read_text()),
+                dict(token=s["token"], advance="subtitle"),
             )
             action.unlink()
             self.assertFalse(self.driver.submit_advance(s))
@@ -539,7 +551,8 @@ class SessionTests(unittest.TestCase):
             opener.assert_not_called()
         with patch("disco_vault.save") as save:
             self.assertEqual(
-                self.packet(key="dummy", remember=True, url="https://example.org/v1"), "invalid"
+                self.packet(key="dummy", remember=True, url="https://example.org/v1"),
+                "invalid",
             )
             save.assert_not_called()
 

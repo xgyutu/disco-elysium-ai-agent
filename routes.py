@@ -30,7 +30,7 @@ NAMES = {
     "Whirling-int-f2": "褴褛飞旋二楼",
     "Martinaise-ext": "马丁内斯街区",
 }
-KINDS = {"person": "交谈", "exit": "前往", "object": "调查", "door": "开门"}
+KINDS = {"person": "交谈", "exit": "前往", "object": "调查", "door": "开门", "container": "搜查"}
 
 
 def label(o):
@@ -116,7 +116,7 @@ def menu(state, targets, current):
         linked = next((o for o in ordered if plan["title"] in o.get("goals", ())), None)
         if linked and linked not in picks and len(picks) < 12:
             picks.append(linked)
-    for kind in ("person", "exit", "door", "object"):
+    for kind in ("person", "exit", "door", "object", "container"):
         for item in [o for o in ordered if o.get("kind") == kind and o not in picks][:2]:
             if len(picks) < 16:
                 picks.append(item)

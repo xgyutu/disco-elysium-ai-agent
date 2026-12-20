@@ -50,7 +50,11 @@ def valid(config, original):
         or config["priced"] is not original["priced"]
     ):
         return False
-    if config["goal"] not in tuple(GOALS) or config["effort"] not in ("low", "high", "max"):
+    if config["goal"] not in tuple(GOALS) or config["effort"] not in (
+        "low",
+        "high",
+        "max",
+    ):
         return False
     for k, lo, hi in [("limit", 1, 300), ("requests", 1, 100), ("explore", 0, 10)]:
         if config[k] == "unlimited":
@@ -123,23 +127,26 @@ MESSAGES = {
     "等目标": "没有可达目标，请检查门锁",
     "等选项": "等待游戏显示可用选项",
     "调查中": "正在检查任务与可达路线",
+    "探索中": "正在寻找新线索和互动目标",
+    "收集中": "正在收取容器里的物品",
     "选答中": "正在核对对话选项",
     "移动中": "正在走向调查目标",
     "需接管": "未确认进展，请手动接管",
-    "连接失败": "请求失败，检查网络后重试",
+    "连接失败": "连接失败，稍后自动重试",
     "已达上限": "请检查费用或请求上限",
     "操作上限": "已达步数上限，可在设置调整",
     "钥匙串": "请解锁钥匙串或重新填写密钥",
     "待配置": "请点齿轮填写 API Key",
-    "回复截断": "输出超限，已暂停。可调低档位",
-    "回复异常": "未收到有效选项，已暂停",
+    "回复截断": "回复超限，稍后自动重试",
+    "回复异常": "未收到有效选项，稍后自动重试",
     "接口 401": "鉴权未通过，请检查密钥",
-    "接口 429": "智谱限流，请稍后手动重试",
+    "接口 429": "智谱限流，稍后自动重试",
     "等待回执": "已提交选择，等待游戏确认",
     "待核对": "游戏状态已变化，放弃旧选择",
     "不可识别": "未能读取游戏状态，暂停操作",
     "等场景": "请先回到可自由行动的场景",
     "等新目标": "路线已查完，可手动换区",
+    "等路线": "已走过附近路线，稍后重新检查",
 }
 
 TARGET_NAMES = {
@@ -325,7 +332,12 @@ def receive(driver, sock):
         write(
             driver.folder,
             "config",
-            dict(settings=config, url=target, hasKey=bool(key), stored=key is disco_vault.SAVED),
+            dict(
+                settings=config,
+                url=target,
+                hasKey=bool(key),
+                stored=key is disco_vault.SAVED,
+            ),
         )
         if hasattr(driver, "preferences") and target == ZHIPU_URL:
             try:
@@ -382,7 +394,8 @@ class Activity:
             self.subject = target_name(label)
             self.lines = self.answers = 0
             self.queue(
-                "已开始调查" + self.subject + "。", "已走近" + self.subject + "。正在调查。"
+                "已开始调查" + self.subject + "。",
+                "已走近" + self.subject + "。正在调查。",
             )
         elif kind in ("model", "single", "continue"):
             self.lines += 1
@@ -439,7 +452,7 @@ def can_investigate(state):
     return bool(state.get("canInvestigate", state.get("canMove", False)))
 
 
-def phase_for(state, remaining_targets, *, explored=0, has_target=True):
+def phase_for(state, remaining_targets, *, explored=0, has_target=True, has_frontier=False):
     """Live availability is independent of the slower narrative summary."""
     if not state.get("enabled"):
         return "已暂停"
@@ -467,6 +480,8 @@ def phase_for(state, remaining_targets, *, explored=0, has_target=True):
         return "等开局"
     if state["status"] == "waiting":
         return "等选项"
+    if state["status"] == "loot":
+        return "收集中"
     if state["status"] == "dialogue":
         return "选答中" if state.get("options") else "等选项"
     if state.get("moving"):
@@ -481,7 +496,19 @@ def phase_for(state, remaining_targets, *, explored=0, has_target=True):
         if not can_investigate(state):
             return "等移动"
         if state.get("nearby"):
-            return "调查中" if has_target else "等新目标"
+            return (
+                "调查中"
+                if has_target
+                else "探索中"
+                if has_frontier
+                else "等路线"
+                if state.get("waypoints")
+                else "等新目标"
+            )
+        if has_frontier:
+            return "探索中"
+        if state.get("waypoints"):
+            return "等路线"
         return "等目标"
     if explored:
         return "调查完成"

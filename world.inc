@@ -13,11 +13,10 @@ static Position position(P obj) {
 }
 // A ground click requires a nav point under the cursor. Interact uses the entity's
 // own destination. Only accept that case when the character is otherwise free.
-static bool readyForEntity(P play, P actor, bool groundMovement) {
+static bool readyForEntity(P play, P actor) {
     try {
         if (!value<bool>(call(play, "get_isActiveAndEnabled"), "Boolean") ||
             value<bool>(field(play, "isTeleporting"), "Boolean") ||
-            value<bool>(field(play, "EnvironmentTriggerActive"), "Boolean") ||
             value<int>(call(field(play, "inputLocks"), "get_Count"), "Int32") != 0 ||
             !value<bool>(call(nullptr, "get_isReady", klass("Sunshine", "AreaManager")), "Boolean") ||
             value<bool>(field(actor, "movementCommandLock"), "Boolean") ||
@@ -29,14 +28,9 @@ static bool readyForEntity(P play, P actor, bool groundMovement) {
         if (!cam || !nav || !input || value<bool>(call(cam, "get_IsLocked"), "Boolean") ||
             value<bool>(call(input, "get_IsLoading"), "Boolean") ||
             !value<bool>(call(nav, "get_isReady"), "Boolean") ||
-            !value<bool>(call(nav, "get_isOnNavMesh"), "Boolean") ||
-            value<bool>(call(nav, "get_hasPath"), "Boolean"))
+            !value<bool>(call(nav, "get_isOnNavMesh"), "Boolean"))
             return false;
-        if (groundMovement)
-            return true;
-        P pointer = call(nullptr, "get_pointer", klass("Voidforge", "InputManager"));
-        return pointer && value<bool>(call(pointer, "get_isActive"), "Boolean") &&
-               !call(pointer, "get_navPoint");
+        return true;
     } catch (S) {
         return false;
     }
@@ -97,7 +91,74 @@ static float routeLength(P agent, Position dest) {
         return -1;
     return dist;
 }
+// Sample reachable ground on the game's own navigation mesh, without teleporting.
+static NSArray *scoutPoints(P nav, Position here) {
+    API(class_get_method_from_name, P, P, S, int);
+    API(object_new, P, P);
+    API(object_unbox, P, P);
+    API(runtime_invoke, P, P, P, P *, P *);
+    P mesh = klass("UnityEngine.AI", "NavMesh"), hitType = klass("UnityEngine.AI", "NavMeshHit");
+    P sample = require(class_get_method_from_name(mesh, "SamplePosition", 4), "SamplePosition");
+    NSMutableArray *points = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (float radius : {8.f, 11.313708f, 16.f, 24.f}) {
+        for (int i = 0; i < 8; i++) {
+            float angle = float(i) * float(M_PI / 4.0);
+            Position candidate = {here.x + cosf(angle) * radius, here.y, here.z + sinf(angle) * radius};
+            P hit = require(object_new(hitType), "NavMeshHit"), err = nullptr;
+            float tolerance = 2.5f;
+            int mask = -1;
+            P args[] = {&candidate, object_unbox(hit), &tolerance, &mask};
+            P found = runtime_invoke(sample, nullptr, args, &err);
+            if (err || !value<bool>(found, "Boolean"))
+                continue;
+            Position dest = position(field(hit, "m_Position"));
+            float length = -1;
+            try {
+                length = routeLength(nav, dest);
+            } catch (S) {
+                continue;
+            }
+            if (!isfinite(length) || length < 4 || length > 55)
+                continue;
+            NSArray *coords =
+                @[ @(lround(dest.x * 10)), @(lround(dest.y * 10)), @(lround(dest.z * 10)) ];
+            if ([seen containsObject:coords])
+                continue;
+            [seen addObject:coords];
+            [points addObject:@{@"position" : coords, @"distance" : @(lround(length * 10))}];
+        }
+    }
+    return points;
+}
+
+static void walkToPoint(Position dest) {
+    API(class_get_method_from_name, P, P, S, int);
+    API(method_get_param, P, P, unsigned);
+    API(class_from_type, P, P);
+    API(class_get_field_from_name, P, P, S);
+    API(field_static_get_value, void, P, P);
+    API(value_box, P, P, P);
+    API(runtime_invoke, P, P, P, P *, P *);
+    P play = require(first("GameController", "Sunshine"), "controller");
+    P move = require(class_get_method_from_name(cls(play), "MoveToTarget", 5), "MoveToTarget");
+    P modeType = class_from_type(method_get_param(move, 1));
+    P purposeType = class_from_type(method_get_param(move, 2));
+    if (modeType != klass("Sunshine", "MovementMode"))
+        throw "movement mode";
+    int mode = 0, purpose = 0;
+    field_static_get_value(require(class_get_field_from_name(modeType, "RUN"), "RUN"), &mode);
+    field_static_get_value(require(class_get_field_from_name(purposeType, "UNIVERSAL"), "UNIVERSAL"),
+                           &purpose);
+    P boxed = require(value_box(klass("UnityEngine", "Vector3"), &dest), "Vector3");
+    bool first = false, second = false;
+    P args[] = {boxed, &mode, &purpose, &first, &second}, err = nullptr;
+    runtime_invoke(move, play, args, &err);
+    if (err)
+        throw "movement rejected";
+}
 static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, NSData *raw) {
+    API(class_is_assignable_from, bool, P, P);
     state[@"canInvestigate"] = @NO;
     if ([state[@"loadingSave"] boolValue] || [state[@"loadUnknown"] boolValue] ||
         [state[@"loading"] boolValue] || [state[@"inMenu"] boolValue])
@@ -109,7 +170,7 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
     if (!view || cls(view) != klass("Sunshine.Views", "ClearView") || confirmation().length)
         return;
     P play = first("GameController", "Sunshine");
-    if (!play || !value<bool>(call(nullptr, "CanSave", klass("", "SunshinePersistence")), "Boolean"))
+    if (!play)
         return;
     bool canMove = value<bool>(call(play, "get_canMove"), "Boolean");
     bool moving = value<bool>(call(play, "get_isMoving"), "Boolean");
@@ -135,19 +196,20 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
         }
     }
     if (moving || [state[@"worldLocked"] boolValue] || [state[@"blockedByOrb"] boolValue] ||
-        !readyForEntity(play, actor, canMove))
+        !readyForEntity(play, actor))
         return;
     state[@"canInvestigate"] = @YES;
     if (!getenv("DE_EXPLORE"))
         return;
     NSMutableArray *options = [NSMutableArray array], *opened = [NSMutableArray array];
-    P basic = klass("FortressOccident", "BasicEntity"), npc = klass("FortressOccident", "Character"),
+    P npc = klass("FortressOccident", "Character"),
       transition = klass("FortressOccident", "TransitionEntity"),
-      door = klass("FortressOccident", "Door");
+      door = klass("FortressOccident", "Door"), container = klass("Sunshine", "ContainerSource");
     P nav = call(call(actor, "get_characterNavigator"), "get_GetNavAgent");
     // Cache only distances, never Unity object pointers. Revalidate before acting.
     static NSMutableDictionary *paths = nil;
     static NSArray *origin;
+    static NSArray *points;
     static double calculated = 0;
     double now = NSProcessInfo.processInfo.systemUptime;
     NSArray *start = @[
@@ -156,6 +218,7 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
     ];
     if (![start isEqual:origin] || now - calculated > 45) {
         paths = [NSMutableDictionary dictionary];
+        points = nil;
         origin = start;
         calculated = now;
     }
@@ -170,21 +233,23 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
             continue;
         try {
             P type = cls(entity);
-            if (type != basic && type != npc && type != transition && type != door)
-                continue;
+            bool isNpc = class_is_assignable_from(npc, type);
+            bool isTransition = class_is_assignable_from(transition, type);
+            bool isDoor = class_is_assignable_from(door, type);
+            bool isContainer = class_is_assignable_from(container, type);
             if (!value<bool>(call(entity, "get_isActiveAndEnabled"), "Boolean") ||
                 !value<bool>(call(entity, "get_IsAccessible"), "Boolean") ||
                 !value<bool>(call(entity, "get_CanInteract"), "Boolean"))
                 continue;
             NSString *kind = @"object", *area = @"";
-            if (type == transition) {
+            if (isTransition) {
                 if (value<bool>(field(entity, "IsLocked"), "Boolean"))
                     continue;
                 area = str(field(entity, "area"));
                 if (!area.length)
                     continue;
                 kind = @"exit";
-            } else if (type == door) {
+            } else if (isDoor) {
                 if (value<bool>(call(entity, "get_IsOpen"), "Boolean")) {
                     [opened addObject:@(value<int>(call(entity, "GetInstanceID"), "Int32"))];
                     continue;
@@ -193,11 +258,13 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
                     value<bool>(call(entity, "get_IsInTransition"), "Boolean"))
                     continue;
                 kind = @"door";
+            } else if (isContainer) {
+                kind = @"container";
             } else {
                 if (!value<bool>(call(entity, "get_HasDialogue"), "Boolean") ||
                     !value<bool>(call(entity, "CanPlayDialogue"), "Boolean"))
                     continue;
-                if (type == npc)
+                if (isNpc)
                     kind = @"person";
             }
             int key = value<int>(call(entity, "GetInstanceID"), "Int32");
@@ -210,7 +277,7 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
             NSNumber *distance = paths[@(key)];
             if (!distance || [requested isEqual:@(key)]) {
                 Position there =
-                    type == npc ? position(call(entity, "get_position")) : destinationFor(entity, here);
+                    isNpc ? position(call(entity, "get_position")) : destinationFor(entity, here);
                 if (!isfinite(there.x) || !isfinite(there.z) || !isfinite(there.y))
                     continue;
                 float length = routeLength(nav, there);
@@ -239,6 +306,14 @@ static void inspectWorld(NSMutableDictionary *state, std::map<int, P> &targets, 
     [options sortUsingDescriptors:@[ [NSSortDescriptor sortDescriptorWithKey:@"id" ascending:YES] ]];
     state[@"nearby"] = options;
     state[@"openDoors"] = [opened sortedArrayUsingSelector:@selector(compare:)];
+    if (!points) {
+        try {
+            points = scoutPoints(nav, here);
+        } catch (S) {
+            points = @[];
+        }
+    }
+    state[@"waypoints"] = points;
 }
 static void interact(P obj) {
     // ClickEventData is nested under Interactable, so resolve it from the method.

@@ -123,6 +123,23 @@ static bool interactive() { return NSApp.active || (testSaves && getenv("DE_TRIA
 #include "advance.inc"
 static NSDictionary *snapshot(std::map<int, P> &buttons) {
     static P manager = klass("PixelCrushers.DialogueSystem", "DialogueManager");
+    if (interactive()) {
+        for (P c : objects("Sunshine", "Container")) {
+            try {
+                if (!value<bool>(call(c, "IsActive"), "Boolean"))
+                    continue;
+                P b = field(c, "takeAllButton");
+                if (b && value<bool>(call(b, "get_isActiveAndEnabled"), "Boolean") &&
+                    value<bool>(call(b, "IsInteractable"), "Boolean")) {
+                    int key = value<int>(call(b, "GetInstanceID"), "Int32");
+                    buttons[key] = b;
+                    return @{@"status" : @"loot", @"loot" : @(key)};
+                }
+            } catch (S) {
+                continue;
+            }
+        }
+    }
     if (!interactive() || !value<bool>(call(nullptr, "get_hasInstance", manager), "Boolean") ||
         !value<bool>(call(nullptr, "get_isConversationActive", manager), "Boolean"))
         return @{@"status" : @"idle"};
@@ -348,6 +365,32 @@ static void tick() {
     if (!enabled || !interactive() || [now[@"loadingSave"] boolValue] ||
         [now[@"loadUnknown"] boolValue] || [now[@"confirm"] length])
         return;
+    if ([a[@"scout"] isKindOfClass:NSNumber.class] && !consumed && [now[@"canInvestigate"] boolValue]) {
+        NSInteger index = [a[@"scout"] integerValue];
+        NSArray *points = now[@"waypoints"];
+        if (index < 1 || index > (NSInteger)points.count)
+            return;
+        NSArray *p = points[index - 1][@"position"];
+        if (p.count != 3)
+            return;
+        Position dest = {[p[0] floatValue] / 10, [p[1] floatValue] / 10, [p[2] floatValue] / 10};
+        P actor = call(nullptr, "get_Main", klass("FortressOccident", "Character"));
+        P nav = call(call(actor, "get_characterNavigator"), "get_GetNavAgent");
+        float distance = routeLength(nav, dest);
+        if (!isfinite(distance) || distance < 4 || distance > 55)
+            return;
+        if (testSaves)
+            verifyTrial();
+        consumed = true;
+        walkToPoint(dest);
+        [[NSJSONSerialization dataWithJSONObject:@{
+            @"token" : token,
+            @"scout" : @(index)
+        }
+                                         options:0
+                                           error:nil] writeToFile:path(@"scout-ack") atomically:YES];
+        return;
+    }
     if ([a[@"sheet"] isEqual:@"open"] && !consumed && !sheetOwned &&
         [now[@"canInvestigate"] boolValue] && [now[@"skillPoints"] intValue] > 0 &&
         (testSaves || [hudView.config[@"leveling"] boolValue])) {
